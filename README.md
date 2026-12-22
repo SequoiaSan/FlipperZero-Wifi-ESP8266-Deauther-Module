@@ -53,61 +53,85 @@ or
 [How To Update FlipperZero firmware](https://www.youtube.com/watch?v=PUn7XJrslQ4) (choose **Install from file**)
 
 
-### Or compile firmwares on your own
+### Or compile the firmwares yourself
 
-Flash [firmware](https://github.com/SequoiaSan/FlipperZero-Wifi-ESP8266-Deauther-Module/tree/FlipperZero-Module-v2/esp8266_deauther) on Wemos D1 Mini
+**Flipper Zero app (.fap)**
 
-Compile firmware for FlipperZero with new [application](https://github.com/SequoiaSan/FlipperZero-Wifi-ESP8266-Deauther-Module/tree/FlipperZero-Module-v2/FlipperZeroModule/FlipperZero-ESP8266-Deauth-App)
+The app is a regular external application, so it is built with
+[ufbt](https://pypi.org/project/ufbt/) and copied to the SD card - the Flipper firmware itself
+does not have to be rebuilt:
+
+```bash
+python3 -m pip install --upgrade ufbt
+ufbt update                       # SDK for the latest official release
+cd FlipperZeroModule/FlipperZero-ESP8266-Deauth-App
+ufbt                              # -> dist/esp8266_deauth.fap
+ufbt launch                       # upload over USB and start it (close qFlipper first)
+```
+
+Copy `dist/esp8266_deauth.fap` to `/ext/apps/GPIO/` on the SD card if you would rather install it
+by hand. It appears under **Apps -> GPIO -> DSTIKE Deauther**.
+
+A `.fap` has to match the API major version of the firmware it runs on. For a custom firmware
+(Unleashed, Momentum, RogueMaster) build with that firmware's own SDK, for example
+`ufbt update --index-url=https://up.unleashedflip.com/directory.json`, or use its build system.
+
+**ESP8266 module firmware**
+
+The sketch needs the deauther ESP8266 core (a patched core; the stock
+`esp8266:esp8266` one cannot send the frames this firmware relies on):
+
+```bash
+arduino-cli core update-index \
+  --additional-urls https://raw.githubusercontent.com/SpacehuhnTech/arduino/main/package_spacehuhn_index.json
+arduino-cli core install deauther:esp8266@2.7.5 \
+  --additional-urls https://raw.githubusercontent.com/SpacehuhnTech/arduino/main/package_spacehuhn_index.json
+arduino-cli compile --fqbn deauther:esp8266:generic \
+  --build-property "build.extra_flags=-DESP8266 -DFLIPPERZERO_MODULE_SEQUOIA" \
+  --output-dir dist esp8266_deauther
+```
+
+Both builds also run in CI on every push (`.github/workflows/build.yml`), and the `.fap` and `.bin`
+are attached to the run as artifacts.
 
 Use next schematics to solder the WiFi Scanner board for FlipperZero
 
 ![image](https://github.com/SequoiaSan/FlipperZero-Wifi-ESP8266-Deauther-Module/blob/FlipperZero-Module-v2/FlipperZeroModule/rep_images/Schematics_1.jpg?raw=true)
 
-# How to add new application on FlipperZero
+# The link between the two
 
-1. Copy [folders](https://github.com/SequoiaSan/FlipperZero-WiFi-Scanner_Module-ESP8266/tree/main/FlipperZero-WiFi-Scanner-App) and paste directly into [root folder of original firmware](https://github.com/flipperdevices/flipperzero-firmware).
-2. Add new applications category in [/fbt_options.py](https://github.com/flipperdevices/flipperzero-firmware/blob/dev/fbt_options.py) my_apps for example
-<pre>
-FIRMWARE_APPS = {
-    "default": (
-        "crypto_start",
-        # Svc
-        "basic_services",
-        # Apps
-        "basic_apps",
-        "updater_app",
-        "archive",
-        
-        <b># My Apps</b>
-        <b>"my_apps",</b>
-        
-        # Settings
-        "passport",
-        "system_settings",
-        "about",
-        # Plugins
-        "basic_plugins",
-        # Debug
-        "debug_apps",
-    ),
-    "unit_tests": (
-        "basic_services",
-        "unit_tests",
-    ),
-}
-</pre>
-3. Add new apps category and our app into [applications/meta/application.fam](https://github.com/flipperdevices/flipperzero-firmware/blob/dev/applications/meta/application.fam)
-```
-App(
-    appid="my_apps",
-    name="My applications for main menu",
-    apptype=FlipperAppType.METAPACKAGE,
-    provides=[
-        "esp8266_deauth",
-    ],
-)
-```
-4. Compile with any [method](https://github.com/flipperdevices/flipperzero-firmware/blob/dev/ReadMe.md#compile-everything-1) provided by FlipperZero dev team
+The module mirrors its 128x64 OLED framebuffer to the Flipper over UART at 230400 baud, and the
+Flipper drives four of the module's button inputs with GPIO lines.
+
+* On boot the module sends `WFDM_0.2\n`. The app only starts drawing once it has seen that line,
+  and reports "Old module firmware" if the module still answers `WFDM_0.1`, so reflash both sides
+  together.
+* Screen updates are framed: `A5 5A | type | length (16 bit LE) | payload | xor`. Only the 8-pixel
+  rows that changed are sent, with a full frame at least every 2 s, so a dropped byte costs one
+  frame instead of shifting the picture for good.
+* UP/DOWN/OK idle high and are pulled low while pressed. BACK sits on the ESP's GPIO15, which must
+  be low while the ESP boots, so that line idles low and is driven high while pressed.
+* Both sides include their own copy of `FlipperZeroWiFiDeauthModuleDefines.h`. The two files must
+  stay identical - change them together.
+
+# Wiring the module needs
+
+UART, 5 V and ground are all the app needs to show the module's screen. The rest is optional and
+has to be soldered for the matching feature to work:
+
+| Flipper pin | ESP8266 | Needed for |
+| --- | --- | --- |
+| 13 (TX) / 14 (RX) | RX / TX | the screen - required |
+| 1 (5V), 8/11/18 (GND) | VIN, GND | power - required |
+| 16 (PC0) | GND | the "Attach the module" screen. Set `DEAUTH_ENABLE_MODULE_DETECTION` to 1 in `esp8266_deauth.c` only if this pin really is tied to ground; left floating, the reading is a coin flip |
+| PC3 / PB2 / PB3 / PA4 | GPIO14 / 12 / 13 / 15 | UP / DOWN / OK / BACK. Without them the Flipper mirrors the screen but cannot drive the menu |
+
+With detection off the module is powered as soon as the app starts, and the app shows
+"Module went quiet" if no frame arrives for 5 s.
+
+**Flashing the module while it sits on the Flipper does not work.** The Flipper's UART TX holds the
+module's RX line, so the ESP's bootloader never hears esptool even though it is in download mode.
+Take the module off the header, or power the Flipper down, before reflashing it.
 
 # Issues
 
