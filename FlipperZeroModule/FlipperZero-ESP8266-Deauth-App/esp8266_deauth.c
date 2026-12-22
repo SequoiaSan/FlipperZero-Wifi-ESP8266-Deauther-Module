@@ -40,9 +40,17 @@
 /* 1: power the module from pin 1 (5 V OTG) while the app runs.
  * 0: the module is powered externally. */
 #define DEAUTH_ENABLE_MODULE_POWER 1
-/* 1: wait for PC0 to be pulled low before powering the module up, and leave the
- * app when it goes high again. */
-#define DEAUTH_ENABLE_MODULE_DETECTION 1
+/* 1: wait for PC0 (pin 16) to be pulled low before powering the module up, and
+ * go back to waiting when it goes high again. Only turn this on if the module
+ * really does tie that pin to ground - on a board that leaves it floating the
+ * reading is a coin flip and the app can sit on "Attach the module" for ever.
+ * With it off, the module is powered as soon as the app starts and the link is
+ * judged by whether frames keep arriving. */
+#define DEAUTH_ENABLE_MODULE_DETECTION 0
+
+/* No frame for this long means the module is gone or silent. It sends a full
+ * frame every 2 s even when its screen does not change. */
+#define DEAUTH_LINK_TIMEOUT_MS 5000
 
 typedef enum {
     DeauthViewMain,
@@ -52,6 +60,7 @@ typedef enum {
     DeauthStateWaitingForModule, // detect pin high, nothing attached
     DeauthStateInitializing, // powered, waiting for the handshake
     DeauthStateModuleActive, // mirroring the module's screen
+    DeauthStateModuleSilent, // handshake seen, but the frames stopped
     DeauthStateModuleOutdated, // module speaks the old, unframed protocol
     DeauthStateSerialBusy, // another app holds the UART
 } DeauthState;
@@ -116,6 +125,7 @@ typedef struct {
     uint8_t frame_payload[FZ_FRAME_MAX_PAYLOAD];
     uint32_t frames;
     uint32_t frame_errors;
+    uint32_t last_frame_tick;
 } DeauthApp;
 
 // ---------------------------------------------------------------------------
@@ -175,6 +185,8 @@ static void deauth_apply_frame(DeauthApp* app) {
     size_t offset = (size_t)page_first * FZ_SCREEN_WIDTH;
     size_t length = (size_t)(page_last - page_first + 1) * FZ_SCREEN_WIDTH;
     app->frames++;
+    app->last_frame_tick = furi_get_tick();
+    if(app->state == DeauthStateModuleSilent) deauth_set_state(app, DeauthStateModuleActive);
 
     with_view_model(
         app->view,
@@ -258,34 +270,53 @@ static void deauth_parse_byte(DeauthApp* app, uint8_t byte) {
     }
 }
 
-/* Until the handshake arrives, printable bytes are also collected into a line
- * buffer. A module with the old firmware announces itself as WFDM_0.1 and then
- * sends unframed screen data, which this app cannot use - say so instead of
- * waiting forever. */
-static void deauth_parse_handshake_byte(DeauthApp* app, uint8_t byte) {
-    if(byte == '\n' || byte == '\r') {
-        if(app->handshake_len > 0) {
-            app->handshake[app->handshake_len] = '\0';
-            if(strcmp(app->handshake, MODULE_CONTEXT_INITIALIZATION) == 0) {
-                FURI_LOG_I(TAG, "module ready: %s", app->handshake);
-                app->handshake_done = true;
-                deauth_set_state(app, DeauthStateModuleActive);
-            } else if(strcmp(app->handshake, WIFI_MODULE_INIT_LEGACY) == 0) {
-                FURI_LOG_W(TAG, "module runs the old protocol: %s", app->handshake);
-                app->handshake_done = true;
-                deauth_set_state(app, DeauthStateModuleOutdated);
-            } else {
-                FURI_LOG_D(TAG, "unexpected line: %s", app->handshake);
-            }
-            app->handshake_len = 0;
-        }
-    } else if(byte >= 0x20 && byte < 0x7F) {
-        if(app->handshake_len < DEAUTH_HANDSHAKE_LEN - 1) {
-            app->handshake[app->handshake_len++] = (char)byte;
-        } else {
-            app->handshake_len = 0; // over-long: drop it
-        }
+/* Until the handshake arrives, printable bytes are collected into a line buffer.
+ *
+ * An ESP8266 prints its boot banner at 74880 baud, which read at 230400 is
+ * binary noise, so the line this sees is usually the handshake with junk glued
+ * to the front. Hence: any byte that cannot be part of the (pure ASCII)
+ * handshake ends the line, an over-long line keeps its tail rather than being
+ * dropped, and the token is matched against the end of the line.
+ *
+ * A module with the old firmware announces itself as WFDM_0.1 and then sends
+ * unframed screen data, which this app cannot use - say so instead of waiting
+ * for ever. */
+static bool deauth_line_ends_with(const char* line, size_t len, const char* token) {
+    size_t token_len = strlen(token);
+    return len >= token_len && strcmp(line + len - token_len, token) == 0;
+}
+
+static void deauth_handshake_line_end(DeauthApp* app) {
+    if(app->handshake_len == 0) return;
+    app->handshake[app->handshake_len] = '\0';
+
+    if(deauth_line_ends_with(app->handshake, app->handshake_len, MODULE_CONTEXT_INITIALIZATION)) {
+        FURI_LOG_I(TAG, "module ready: %s", app->handshake);
+        app->handshake_done = true;
+        deauth_set_state(app, DeauthStateModuleActive);
+    } else if(deauth_line_ends_with(app->handshake, app->handshake_len, WIFI_MODULE_INIT_LEGACY)) {
+        FURI_LOG_W(TAG, "module runs the old protocol: %s", app->handshake);
+        app->handshake_done = true;
+        deauth_set_state(app, DeauthStateModuleOutdated);
+    } else {
+        FURI_LOG_D(TAG, "unexpected line: %s", app->handshake);
     }
+
+    app->handshake_len = 0;
+}
+
+static void deauth_parse_handshake_byte(DeauthApp* app, uint8_t byte) {
+    if(byte < 0x20 || byte >= 0x7F) { // '\n', '\r' and boot-ROM noise alike
+        deauth_handshake_line_end(app);
+        return;
+    }
+
+    if(app->handshake_len >= DEAUTH_HANDSHAKE_LEN - 1) {
+        // Keep the tail: what we are looking for is at the end of the line.
+        memmove(app->handshake, app->handshake + 1, DEAUTH_HANDSHAKE_LEN - 2);
+        app->handshake_len = DEAUTH_HANDSHAKE_LEN - 2;
+    }
+    app->handshake[app->handshake_len++] = (char)byte;
 }
 
 // Level-triggered: called while the stream buffer holds data, so drain it.
@@ -369,6 +400,12 @@ static void deauth_poll_timer_callback(void* context) {
     }
 #endif
 
+    if(app->state == DeauthStateModuleActive && app->frames > 0 &&
+       (furi_get_tick() - app->last_frame_tick) > furi_ms_to_ticks(DEAUTH_LINK_TIMEOUT_MS)) {
+        FURI_LOG_W(TAG, "no frame for %d ms", DEAUTH_LINK_TIMEOUT_MS);
+        deauth_set_state(app, DeauthStateModuleSilent);
+    }
+
     uint32_t errors = app->frame_errors + app->isr_dropped;
     with_view_model(
         app->view,
@@ -413,6 +450,13 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
 
     case DeauthStateModuleActive: // handshake done, no frame yet
         canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Module ready");
+        canvas_set_font(canvas, FontSecondary);
+        snprintf(buf, sizeof(buf), "frames %lu, errors %lu", model->frames, model->frame_errors);
+        canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignCenter, buf);
+        break;
+
+    case DeauthStateModuleSilent:
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Module went quiet");
         canvas_set_font(canvas, FontSecondary);
         snprintf(buf, sizeof(buf), "frames %lu, errors %lu", model->frames, model->frame_errors);
         canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignCenter, buf);

@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <random>
+#include <string>
 
 extern "C" {
 void th_reset(void);
@@ -112,6 +113,31 @@ int main() {
     th_reset();
     th_feed_handshake("WFDM_9.9\nnoise\n");
     assert(!th_handshake_done());
+    checks++;
+
+    // 8. The handshake still matches through the ESP's boot banner, which is
+    //    printed at 74880 baud and read here as binary noise. Both shapes seen
+    //    on real hardware: noise glued to the front, and noise long enough to
+    //    overrun the line buffer.
+    th_reset();
+    th_feed_handshake(">>g" MODULE_CONTEXT_INITIALIZATION "\n");
+    assert(th_handshake_done() && th_state() == th_state_active());
+
+    th_reset();
+    std::string long_noise(200, 'x');
+    th_feed_handshake((long_noise + MODULE_CONTEXT_INITIALIZATION + "\n").c_str());
+    assert(th_handshake_done() && th_state() == th_state_active());
+
+    // Non-printable bytes end the line, so noise cannot split the token either.
+    th_reset();
+    {
+        const char noisy[] = "\x80\xfe\x01" "WFDM_0.2\n";
+        for(size_t i = 0; i < sizeof(noisy) - 1; i++) {
+            const char one[2] = {noisy[i], 0};
+            th_feed_handshake(one);
+        }
+    }
+    assert(th_handshake_done() && th_state() == th_state_active());
     checks++;
 
     printf("protocol round-trip: %d checks passed\n", checks);

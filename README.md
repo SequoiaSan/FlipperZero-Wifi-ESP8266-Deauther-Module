@@ -114,6 +114,25 @@ Flipper drives four of the module's button inputs with GPIO lines.
 * Both sides include their own copy of `FlipperZeroWiFiDeauthModuleDefines.h`. The two files must
   stay identical - change them together.
 
+# Wiring the module needs
+
+UART, 5 V and ground are all the app needs to show the module's screen. The rest is optional and
+has to be soldered for the matching feature to work:
+
+| Flipper pin | ESP8266 | Needed for |
+| --- | --- | --- |
+| 13 (TX) / 14 (RX) | RX / TX | the screen - required |
+| 1 (5V), 8/11/18 (GND) | VIN, GND | power - required |
+| 16 (PC0) | GND | the "Attach the module" screen. Set `DEAUTH_ENABLE_MODULE_DETECTION` to 1 in `esp8266_deauth.c` only if this pin really is tied to ground; left floating, the reading is a coin flip |
+| PC3 / PB2 / PB3 / PA4 | GPIO14 / 12 / 13 / 15 | UP / DOWN / OK / BACK. Without them the Flipper mirrors the screen but cannot drive the menu |
+
+With detection off the module is powered as soon as the app starts, and the app shows
+"Module went quiet" if no frame arrives for 5 s.
+
+**Flashing the module while it sits on the Flipper does not work.** The Flipper's UART TX holds the
+module's RX line, so the ESP's bootloader never hears esptool even though it is in download mode.
+Take the module off the header, or power the Flipper down, before reflashing it.
+
 # Issues
 
 If you have issues with unintended app restart then try to add an AMS1117 voltage regulator on 5V to drop it to 3V3 and feed the module.

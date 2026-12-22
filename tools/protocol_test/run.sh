@@ -39,7 +39,7 @@ cp "$here/esp_side.h" "$here/furi_stubs.h" "$here/protocol_test.cpp" "$work/"
 
 cd "$work"
 # -Wno-format: uint32_t is 'unsigned long' on the Flipper and 'unsigned int' here.
-gcc -std=gnu11 -O1 -Wall -Wextra -Wno-format -Wno-unused-function -c app_host.c -o app_host.o
+gcc -std=gnu11 -O1 -Wall -Wextra -Wno-format -Wno-unused-function -Wno-unused-variable -c app_host.c -o app_host.o
 g++ -std=c++17 -O1 -Wall -Wextra -c protocol_test.cpp -o protocol_test.o
 g++ -o protocol_test protocol_test.o app_host.o
 ./protocol_test
