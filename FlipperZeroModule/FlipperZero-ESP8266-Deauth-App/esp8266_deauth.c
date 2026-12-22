@@ -1,0 +1,595 @@
+/**
+ * DSTIKE Deauther - Flipper Zero app for the ESP8266 deauther module.
+ *
+ * The module mirrors its 128x64 OLED screen to the Flipper over UART and the
+ * Flipper drives four of the module's button inputs with GPIO lines, so the
+ * Flipper acts as screen and keypad for the deauther firmware.
+ *
+ * Wiring (unchanged from the original board):
+ *   Flipper pin 13 (TX)  -> ESP RX          Flipper pin 14 (RX) <- ESP TX
+ *   Flipper pin 1 (5V)   -> ESP 5V/VIN      GND <-> GND
+ *   PC3 -> GPIO14 (UP)   PB2 -> GPIO12 (DOWN)
+ *   PB3 -> GPIO13 (OK)   PA4 -> GPIO15 (BACK, active high - see below)
+ *   PC0 <- module ground, used as "module attached" detect
+ *
+ * UP/DOWN/OK idle high and are pulled low while pressed (the module reads them
+ * with INPUT_PULLUP). BACK sits on the ESP's GPIO15, which must be low while the
+ * ESP boots, so that line idles low and is driven high while pressed; the module
+ * reads it as an active-high input.
+ *
+ * Data path:
+ *   USART IRQ (ISR) -> FuriStreamBuffer -> the ViewDispatcher's event loop ->
+ *   frame parser -> view model -> redraw.
+ */
+#include <furi.h>
+#include <furi_hal.h>
+#include <gui/gui.h>
+#include <gui/view_dispatcher.h>
+#include <expansion/expansion.h>
+#include <power/power_service/power.h>
+
+#include "FlipperZeroWiFiDeauthModuleDefines.h"
+
+#define TAG "Esp8266Deauth"
+
+#define DEAUTH_SERIAL_ID FuriHalSerialIdUsart // pins 13 (TX) / 14 (RX)
+#define DEAUTH_RX_BUF_SIZE 1024
+#define DEAUTH_POLL_PERIOD_MS 100
+#define DEAUTH_HANDSHAKE_LEN 32
+
+/* 1: power the module from pin 1 (5 V OTG) while the app runs.
+ * 0: the module is powered externally. */
+#define DEAUTH_ENABLE_MODULE_POWER 1
+/* 1: wait for PC0 to be pulled low before powering the module up, and leave the
+ * app when it goes high again. */
+#define DEAUTH_ENABLE_MODULE_DETECTION 1
+
+typedef enum {
+    DeauthViewMain,
+} DeauthViewId;
+
+typedef enum {
+    DeauthStateWaitingForModule, // detect pin high, nothing attached
+    DeauthStateInitializing, // powered, waiting for the handshake
+    DeauthStateModuleActive, // mirroring the module's screen
+    DeauthStateModuleOutdated, // module speaks the old, unframed protocol
+    DeauthStateSerialBusy, // another app holds the UART
+} DeauthState;
+
+typedef struct {
+    DeauthState state;
+    uint8_t screen[FZ_SCREEN_BYTES];
+    bool screen_valid;
+    uint32_t frames;
+    uint32_t frame_errors;
+} DeauthModel;
+
+typedef enum {
+    DeauthFrameWaitMagic0,
+    DeauthFrameWaitMagic1,
+    DeauthFrameType,
+    DeauthFrameLenLo,
+    DeauthFrameLenHi,
+    DeauthFramePayload,
+    DeauthFrameChecksum,
+} DeauthFrameStage;
+
+typedef struct {
+    const GpioPin* up;
+    const GpioPin* down;
+    const GpioPin* ok;
+    const GpioPin* back;
+} DeauthGpioButtons;
+
+typedef struct {
+    Gui* gui;
+    Expansion* expansion;
+    ViewDispatcher* view_dispatcher;
+    View* view;
+    FuriEventLoopTimer* poll_timer;
+#if DEAUTH_ENABLE_MODULE_POWER
+    Power* power;
+    bool otg_enabled_by_app;
+#endif
+
+    FuriHalSerialHandle* serial; // NULL if the port could not be acquired
+    FuriStreamBuffer* rx_stream; // ISR -> app thread
+
+    DeauthGpioButtons buttons;
+
+    // Written in ISR context, read on the app thread (32-bit aligned: atomic here).
+    volatile uint32_t isr_dropped;
+
+    // App thread only.
+    DeauthState state;
+    bool module_attached;
+    bool handshake_done;
+
+    char handshake[DEAUTH_HANDSHAKE_LEN];
+    size_t handshake_len;
+
+    DeauthFrameStage stage;
+    uint8_t frame_type;
+    uint16_t frame_len;
+    uint16_t frame_pos;
+    uint8_t frame_checksum;
+    uint8_t frame_payload[FZ_FRAME_MAX_PAYLOAD];
+    uint32_t frames;
+    uint32_t frame_errors;
+} DeauthApp;
+
+// ---------------------------------------------------------------------------
+// ISR context: no malloc, no logging, no mutexes, no GUI, timeout 0 only.
+// ---------------------------------------------------------------------------
+static void
+    deauth_serial_rx_callback(FuriHalSerialHandle* handle, FuriHalSerialRxEvent event, void* ctx) {
+    DeauthApp* app = ctx;
+
+    if(event & FuriHalSerialRxEventData) {
+        while(furi_hal_serial_async_rx_available(handle)) {
+            uint8_t byte = furi_hal_serial_async_rx(handle);
+            if(furi_stream_buffer_send(app->rx_stream, &byte, 1, 0) != 1) {
+                app->isr_dropped++;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App thread (the ViewDispatcher's event loop) from here on.
+// ---------------------------------------------------------------------------
+static void deauth_set_state(DeauthApp* app, DeauthState state) {
+    if(app->state == state) return;
+    app->state = state;
+    with_view_model(app->view, DeauthModel * model, { model->state = state; }, true);
+}
+
+static void deauth_apply_frame(DeauthApp* app) {
+    uint8_t page_first;
+    uint8_t page_last;
+    const uint8_t* pixels;
+
+    if(app->frame_type == FZ_FRAME_TYPE_FULL) {
+        if(app->frame_len != FZ_SCREEN_BYTES) {
+            app->frame_errors++;
+            return;
+        }
+        page_first = 0;
+        page_last = FZ_SCREEN_PAGES - 1;
+        pixels = app->frame_payload;
+    } else { // FZ_FRAME_TYPE_PAGES
+        if(app->frame_len < 3) {
+            app->frame_errors++;
+            return;
+        }
+        page_first = app->frame_payload[0];
+        page_last = app->frame_payload[1];
+        pixels = app->frame_payload + 2;
+        if(page_first > page_last || page_last >= FZ_SCREEN_PAGES ||
+           app->frame_len != 2u + (page_last - page_first + 1u) * FZ_SCREEN_WIDTH) {
+            app->frame_errors++;
+            return;
+        }
+    }
+
+    size_t offset = (size_t)page_first * FZ_SCREEN_WIDTH;
+    size_t length = (size_t)(page_last - page_first + 1) * FZ_SCREEN_WIDTH;
+    app->frames++;
+
+    with_view_model(
+        app->view,
+        DeauthModel * model,
+        {
+            memcpy(model->screen + offset, pixels, length);
+            model->screen_valid = true;
+            model->frames = app->frames;
+            model->frame_errors = app->frame_errors + app->isr_dropped;
+        },
+        true);
+}
+
+/* Frame parser. Anything that is not a well-formed frame is dropped and the
+ * parser resynchronises on the next magic sequence, so noise and the ESP's boot
+ * ROM chatter cost at most one frame. */
+static void deauth_parse_byte(DeauthApp* app, uint8_t byte) {
+    switch(app->stage) {
+    case DeauthFrameWaitMagic0:
+        if(byte == FZ_FRAME_MAGIC_0) app->stage = DeauthFrameWaitMagic1;
+        break;
+
+    case DeauthFrameWaitMagic1:
+        if(byte == FZ_FRAME_MAGIC_1) {
+            app->stage = DeauthFrameType;
+        } else if(byte == FZ_FRAME_MAGIC_0) {
+            // stay here: 0xA5 0xA5 0x5A is still a valid start
+        } else {
+            app->stage = DeauthFrameWaitMagic0;
+        }
+        break;
+
+    case DeauthFrameType:
+        if(byte == FZ_FRAME_TYPE_FULL || byte == FZ_FRAME_TYPE_PAGES) {
+            app->frame_type = byte;
+            app->frame_checksum = byte;
+            app->stage = DeauthFrameLenLo;
+        } else {
+            app->frame_errors++;
+            app->stage = DeauthFrameWaitMagic0;
+        }
+        break;
+
+    case DeauthFrameLenLo:
+        app->frame_len = byte;
+        app->frame_checksum ^= byte;
+        app->stage = DeauthFrameLenHi;
+        break;
+
+    case DeauthFrameLenHi:
+        app->frame_len |= (uint16_t)byte << 8;
+        app->frame_checksum ^= byte;
+        if(app->frame_len == 0 || app->frame_len > FZ_FRAME_MAX_PAYLOAD) {
+            app->frame_errors++;
+            app->stage = DeauthFrameWaitMagic0;
+        } else {
+            app->frame_pos = 0;
+            app->stage = DeauthFramePayload;
+        }
+        break;
+
+    case DeauthFramePayload:
+        app->frame_payload[app->frame_pos++] = byte;
+        app->frame_checksum ^= byte;
+        if(app->frame_pos == app->frame_len) app->stage = DeauthFrameChecksum;
+        break;
+
+    case DeauthFrameChecksum:
+        if(byte == app->frame_checksum) {
+            deauth_apply_frame(app);
+        } else {
+            app->frame_errors++;
+            FURI_LOG_D(TAG, "frame checksum mismatch");
+        }
+        app->stage = DeauthFrameWaitMagic0;
+        break;
+
+    default:
+        app->stage = DeauthFrameWaitMagic0;
+        break;
+    }
+}
+
+/* Until the handshake arrives, printable bytes are also collected into a line
+ * buffer. A module with the old firmware announces itself as WFDM_0.1 and then
+ * sends unframed screen data, which this app cannot use - say so instead of
+ * waiting forever. */
+static void deauth_parse_handshake_byte(DeauthApp* app, uint8_t byte) {
+    if(byte == '\n' || byte == '\r') {
+        if(app->handshake_len > 0) {
+            app->handshake[app->handshake_len] = '\0';
+            if(strcmp(app->handshake, MODULE_CONTEXT_INITIALIZATION) == 0) {
+                FURI_LOG_I(TAG, "module ready: %s", app->handshake);
+                app->handshake_done = true;
+                deauth_set_state(app, DeauthStateModuleActive);
+            } else if(strcmp(app->handshake, WIFI_MODULE_INIT_LEGACY) == 0) {
+                FURI_LOG_W(TAG, "module runs the old protocol: %s", app->handshake);
+                app->handshake_done = true;
+                deauth_set_state(app, DeauthStateModuleOutdated);
+            } else {
+                FURI_LOG_D(TAG, "unexpected line: %s", app->handshake);
+            }
+            app->handshake_len = 0;
+        }
+    } else if(byte >= 0x20 && byte < 0x7F) {
+        if(app->handshake_len < DEAUTH_HANDSHAKE_LEN - 1) {
+            app->handshake[app->handshake_len++] = (char)byte;
+        } else {
+            app->handshake_len = 0; // over-long: drop it
+        }
+    }
+}
+
+// Level-triggered: called while the stream buffer holds data, so drain it.
+static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context) {
+    DeauthApp* app = context;
+    FuriStreamBuffer* stream = object;
+    uint8_t chunk[64];
+    size_t received;
+
+    while((received = furi_stream_buffer_receive(stream, chunk, sizeof(chunk), 0)) > 0) {
+        for(size_t i = 0; i < received; i++) {
+            if(!app->handshake_done) deauth_parse_handshake_byte(app, chunk[i]);
+            deauth_parse_byte(app, chunk[i]);
+        }
+    }
+}
+
+static void deauth_buttons_idle(const DeauthGpioButtons* buttons) {
+    furi_hal_gpio_write(buttons->up, true);
+    furi_hal_gpio_write(buttons->down, true);
+    furi_hal_gpio_write(buttons->ok, true);
+    furi_hal_gpio_write(buttons->back, false); // ESP GPIO15: boot fails if held high
+}
+
+static void deauth_buttons_init(const DeauthGpioButtons* buttons) {
+    furi_hal_gpio_init_simple(buttons->up, GpioModeOutputPushPull);
+    furi_hal_gpio_init_simple(buttons->down, GpioModeOutputPushPull);
+    furi_hal_gpio_init_simple(buttons->ok, GpioModeOutputPushPull);
+    furi_hal_gpio_init_simple(buttons->back, GpioModeOutputPushPull);
+    deauth_buttons_idle(buttons);
+}
+
+static void deauth_buttons_deinit(const DeauthGpioButtons* buttons) {
+    deauth_buttons_idle(buttons);
+    furi_hal_gpio_init_simple(buttons->up, GpioModeAnalog);
+    furi_hal_gpio_init_simple(buttons->down, GpioModeAnalog);
+    furi_hal_gpio_init_simple(buttons->ok, GpioModeAnalog);
+    furi_hal_gpio_init_simple(buttons->back, GpioModeAnalog);
+}
+
+static void deauth_module_power(DeauthApp* app, bool on) {
+#if DEAUTH_ENABLE_MODULE_POWER
+    if(on) {
+        if(!app->otg_enabled_by_app && !power_is_otg_enabled(app->power)) {
+            power_enable_otg(app->power, true);
+            app->otg_enabled_by_app = true;
+        }
+    } else if(app->otg_enabled_by_app) {
+        power_enable_otg(app->power, false);
+        app->otg_enabled_by_app = false;
+    }
+#else
+    UNUSED(app);
+    UNUSED(on);
+#endif
+}
+
+/* Runs on the event loop: module detection and the error counters. */
+static void deauth_poll_timer_callback(void* context) {
+    DeauthApp* app = context;
+
+    if(app->state == DeauthStateSerialBusy) return;
+
+#if DEAUTH_ENABLE_MODULE_DETECTION
+    bool attached = furi_hal_gpio_read(&gpio_ext_pc0) == false;
+
+    if(attached && !app->module_attached) {
+        FURI_LOG_I(TAG, "module attached");
+        app->module_attached = true;
+        deauth_module_power(app, true);
+        deauth_set_state(app, DeauthStateInitializing);
+    } else if(!attached && app->module_attached) {
+        FURI_LOG_I(TAG, "module detached");
+        app->module_attached = false;
+        app->handshake_done = false;
+        app->handshake_len = 0;
+        app->stage = DeauthFrameWaitMagic0;
+        deauth_module_power(app, false);
+        deauth_set_state(app, DeauthStateWaitingForModule);
+        with_view_model(app->view, DeauthModel * model, { model->screen_valid = false; }, false);
+    }
+#endif
+
+    uint32_t errors = app->frame_errors + app->isr_dropped;
+    with_view_model(
+        app->view,
+        DeauthModel * model,
+        {
+            model->frames = app->frames;
+            model->frame_errors = errors;
+        },
+        false);
+}
+
+// GUI thread. Gets the locked model, never the app.
+static void deauth_draw_callback(Canvas* canvas, void* _model) {
+    DeauthModel* model = _model;
+    char buf[40];
+
+    if(model->state == DeauthStateModuleActive && model->screen_valid) {
+        // The module's framebuffer has the same layout as the canvas buffer.
+        uint8_t* buffer = canvas_get_buffer(canvas);
+        size_t size = canvas_get_buffer_size(canvas);
+        memcpy(buffer, model->screen, MIN(size, (size_t)FZ_SCREEN_BYTES));
+        return;
+    }
+
+    canvas_clear(canvas);
+    canvas_set_font(canvas, FontPrimary);
+
+    switch(model->state) {
+    case DeauthStateWaitingForModule:
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Attach the module");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(
+            canvas, 64, 40, AlignCenter, AlignCenter, "ESP8266 deauther on the header");
+        break;
+
+    case DeauthStateInitializing:
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Initializing...");
+        canvas_set_font(canvas, FontSecondary);
+        snprintf(buf, sizeof(buf), "waiting for %s", MODULE_CONTEXT_INITIALIZATION);
+        canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignCenter, buf);
+        break;
+
+    case DeauthStateModuleActive: // handshake done, no frame yet
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Module ready");
+        canvas_set_font(canvas, FontSecondary);
+        snprintf(buf, sizeof(buf), "frames %lu, errors %lu", model->frames, model->frame_errors);
+        canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignCenter, buf);
+        break;
+
+    case DeauthStateModuleOutdated:
+        canvas_draw_str_aligned(canvas, 64, 20, AlignCenter, AlignCenter, "Old module firmware");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(
+            canvas, 64, 36, AlignCenter, AlignCenter, "Reflash the ESP8266 with the");
+        canvas_draw_str_aligned(
+            canvas, 64, 46, AlignCenter, AlignCenter, "sketch from this release");
+        break;
+
+    case DeauthStateSerialBusy:
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "UART is busy");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(
+            canvas, 64, 40, AlignCenter, AlignCenter, "another app holds pins 13/14");
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* Input runs on the app thread. UP/DOWN/OK/BACK are mirrored onto the module's
+ * button lines; a long BACK leaves the app. */
+static bool deauth_input_callback(InputEvent* event, void* context) {
+    DeauthApp* app = context;
+
+    if(event->key == InputKeyBack && event->type == InputTypeLong) {
+        deauth_buttons_idle(&app->buttons);
+        view_dispatcher_stop(app->view_dispatcher);
+        return true;
+    }
+
+    if(app->state != DeauthStateModuleActive) {
+        // Nothing to drive yet: let Back fall through so the app can be left.
+        return false;
+    }
+
+    if(event->type != InputTypePress && event->type != InputTypeRelease) return true;
+    bool pressed = event->type == InputTypePress;
+
+    switch(event->key) {
+    case InputKeyUp:
+        furi_hal_gpio_write(app->buttons.up, !pressed);
+        return true;
+    case InputKeyDown:
+        furi_hal_gpio_write(app->buttons.down, !pressed);
+        return true;
+    case InputKeyOk:
+        furi_hal_gpio_write(app->buttons.ok, !pressed);
+        return true;
+    case InputKeyBack:
+        // Active high: GPIO15 on the ESP has to stay low while it boots.
+        furi_hal_gpio_write(app->buttons.back, pressed);
+        return true;
+    default:
+        return true;
+    }
+}
+
+static uint32_t deauth_exit_callback(void* context) {
+    UNUSED(context);
+    return VIEW_NONE; // leaving to VIEW_NONE stops the dispatcher
+}
+
+static DeauthApp* deauth_app_alloc(void) {
+    DeauthApp* app = malloc(sizeof(DeauthApp));
+    memset(app, 0, sizeof(DeauthApp));
+
+    app->buttons.up = &gpio_ext_pc3;
+    app->buttons.down = &gpio_ext_pb2;
+    app->buttons.ok = &gpio_ext_pb3;
+    app->buttons.back = &gpio_ext_pa4;
+
+    app->gui = furi_record_open(RECORD_GUI);
+    app->rx_stream = furi_stream_buffer_alloc(DEAUTH_RX_BUF_SIZE, 1);
+
+    app->view_dispatcher = view_dispatcher_alloc();
+    view_dispatcher_attach_to_gui(app->view_dispatcher, app->gui, ViewDispatcherTypeFullscreen);
+
+    app->view = view_alloc();
+    view_set_context(app->view, app);
+    view_allocate_model(app->view, ViewModelTypeLocking, sizeof(DeauthModel));
+    view_set_draw_callback(app->view, deauth_draw_callback);
+    view_set_input_callback(app->view, deauth_input_callback);
+    view_set_previous_callback(app->view, deauth_exit_callback);
+    view_dispatcher_add_view(app->view_dispatcher, DeauthViewMain, app->view);
+
+    deauth_buttons_init(&app->buttons);
+
+#if DEAUTH_ENABLE_MODULE_POWER
+    app->power = furi_record_open(RECORD_POWER);
+#endif
+
+#if DEAUTH_ENABLE_MODULE_DETECTION
+    // The module ties this pin to ground; pulled up it reads high when nothing
+    // is attached, so the 5 V rail stays off until a module is there.
+    furi_hal_gpio_init(&gpio_ext_pc0, GpioModeInput, GpioPullUp, GpioSpeedLow);
+    app->state = DeauthStateWaitingForModule;
+#else
+    app->module_attached = true;
+    deauth_module_power(app, true);
+    app->state = DeauthStateInitializing;
+#endif
+
+    // The expansion service may hold the UART: disable it BEFORE acquiring.
+    app->expansion = furi_record_open(RECORD_EXPANSION);
+    expansion_disable(app->expansion);
+
+    app->serial = furi_hal_serial_control_acquire(DEAUTH_SERIAL_ID);
+    if(app->serial) {
+        furi_hal_serial_init(app->serial, FLIPPERZERO_SERIAL_BAUD);
+        furi_hal_serial_async_rx_start(app->serial, deauth_serial_rx_callback, app, true);
+    } else {
+        FURI_LOG_E(TAG, "serial port is busy");
+        app->state = DeauthStateSerialBusy;
+    }
+
+    DeauthState state = app->state;
+    with_view_model(app->view, DeauthModel * model, { model->state = state; }, false);
+
+    FuriEventLoop* loop = view_dispatcher_get_event_loop(app->view_dispatcher);
+    furi_event_loop_subscribe_stream_buffer(
+        loop, app->rx_stream, FuriEventLoopEventIn, deauth_rx_stream_callback, app);
+    app->poll_timer = furi_event_loop_timer_alloc(
+        loop, deauth_poll_timer_callback, FuriEventLoopTimerTypePeriodic, app);
+    furi_event_loop_timer_start(app->poll_timer, furi_ms_to_ticks(DEAUTH_POLL_PERIOD_MS));
+
+    view_dispatcher_switch_to_view(app->view_dispatcher, DeauthViewMain);
+    return app;
+}
+
+static void deauth_app_free(DeauthApp* app) {
+    // 1. Stop the producer (the RX interrupt) before anything it touches goes away.
+    if(app->serial) {
+        furi_hal_serial_async_rx_stop(app->serial);
+        furi_hal_serial_deinit(app->serial);
+        furi_hal_serial_control_release(app->serial);
+    }
+    expansion_enable(app->expansion);
+    furi_record_close(RECORD_EXPANSION);
+
+    // 2. Release the module's button lines and its power.
+    deauth_buttons_deinit(&app->buttons);
+#if DEAUTH_ENABLE_MODULE_DETECTION
+    furi_hal_gpio_init_simple(&gpio_ext_pc0, GpioModeAnalog);
+#endif
+    deauth_module_power(app, false);
+#if DEAUTH_ENABLE_MODULE_POWER
+    furi_record_close(RECORD_POWER);
+#endif
+
+    // 3. Detach from the event loop before the dispatcher that owns it is freed.
+    FuriEventLoop* loop = view_dispatcher_get_event_loop(app->view_dispatcher);
+    furi_event_loop_timer_free(app->poll_timer);
+    furi_event_loop_unsubscribe(loop, app->rx_stream);
+
+    // 4. Views: remove from the dispatcher, then free.
+    view_dispatcher_remove_view(app->view_dispatcher, DeauthViewMain);
+    view_free(app->view);
+    view_dispatcher_free(app->view_dispatcher);
+
+    furi_stream_buffer_free(app->rx_stream);
+    furi_record_close(RECORD_GUI);
+    free(app);
+}
+
+int32_t esp8266_deauth_app(void* p) {
+    UNUSED(p);
+
+    DeauthApp* app = deauth_app_alloc();
+    view_dispatcher_run(app->view_dispatcher);
+    deauth_app_free(app);
+
+    return 0;
+}

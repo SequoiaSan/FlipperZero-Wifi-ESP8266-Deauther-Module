@@ -46,7 +46,14 @@
 // #define DSTIKE_DEAUTHER_WATCH_V2
 // #define DSTIKE_DEAUTHER_MINI
 // #define DSTIKE_DEAUTHER_MINI_EVO
-#define FLIPPERZERO_MODULE_SEQUOIA
+/* Default target of this fork. Build another board with
+ * -DDEAUTHER_BOARD_OVERRIDE -D<BOARD>, e.g.
+ *   arduino-cli compile --fqbn deauther:esp8266:generic \
+ *     --build-property "build.extra_flags=-DESP8266 -DDEAUTHER_BOARD_OVERRIDE -DNODEMCU"
+ */
+#if !defined(DEAUTHER_BOARD_OVERRIDE)
+  #define FLIPPERZERO_MODULE_SEQUOIA
+#endif
 
 // #define LYASI_7W_E27_LAMP
 // #define AVATAR_5W_E14_LAMP

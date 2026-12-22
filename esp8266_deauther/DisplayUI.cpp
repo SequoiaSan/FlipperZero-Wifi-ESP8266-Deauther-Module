@@ -521,7 +521,14 @@ void DisplayUI::setupButtons() {
     up   = new ButtonPullup(BUTTON_UP);
     down = new ButtonPullup(BUTTON_DOWN);
     a    = new ButtonPullup(BUTTON_A);
+#ifdef FLIPPERZERO_MODULE_SEQUOIA
+    // BUTTON_B is GPIO15, which must stay low while the ESP boots, so the
+    // Flipper idles that line low and drives it high while BACK is pressed.
+    // An INPUT_PULLUP button would read as permanently pressed here.
+    b    = new Button(BUTTON_B);
+#else
     b    = new ButtonPullup(BUTTON_B);
+#endif
 
     // === BUTTON UP === //
     up->setOnClicked([this]() {

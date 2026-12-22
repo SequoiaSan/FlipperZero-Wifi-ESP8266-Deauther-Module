@@ -1,0 +1,14 @@
+App(
+    appid="esp8266_deauth",
+    name="DSTIKE Deauther",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="esp8266_deauth_app",
+    requires=["gui"],
+    stack_size=2 * 1024,
+    fap_category="GPIO",
+    fap_icon="esp8266_deauth.png",
+    fap_version="2.0",
+    fap_description="Screen and keypad for an ESP8266 deauther module on the GPIO header",
+    fap_author="SequoiaSan",
+    fap_weburl="https://github.com/SequoiaSan/FlipperZero-Wifi-ESP8266-Deauther-Module",
+)

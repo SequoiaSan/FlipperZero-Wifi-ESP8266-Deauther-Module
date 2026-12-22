@@ -65,7 +65,9 @@ void setup() {
       ; // wait for serial port to connect
     }
 #ifdef FLIPPERZERO_SERIAL_OUTPUT
-    Serial.write(MODULE_CONTEXT_INITIALIZATION);
+    // Newline-terminated so the Flipper app can match it on a line boundary
+    // instead of on "whatever arrived within 25 ms".
+    Serial.write(MODULE_CONTEXT_INITIALIZATION "\n");
 #endif
     prntln();
 
