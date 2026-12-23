@@ -33,7 +33,11 @@
 #define TAG "Esp8266Deauth"
 
 #define DEAUTH_SERIAL_ID FuriHalSerialIdUsart // pins 13 (TX) / 14 (RX)
-#define DEAUTH_RX_BUF_SIZE 1024
+/* A full frame is FZ_FRAME_HEADER_SIZE + FZ_SCREEN_BYTES + 1 = 1030 bytes on the
+ * wire, and the module sends them back to back, so the buffer needs room for
+ * several: with only one frame's worth, any hesitation on the app thread makes
+ * the interrupt drop bytes and no frame ever completes. */
+#define DEAUTH_RX_BUF_SIZE 4096
 #define DEAUTH_POLL_PERIOD_MS 100
 #define DEAUTH_HANDSHAKE_LEN 32
 
@@ -133,6 +137,7 @@ typedef struct {
     uint32_t frames;
     uint32_t frame_errors;
     uint32_t last_frame_tick;
+    bool redraw_pending;
 } DeauthApp;
 
 // ---------------------------------------------------------------------------
@@ -168,6 +173,7 @@ static void deauth_apply_frame(DeauthApp* app) {
 
     if(app->frame_type == FZ_FRAME_TYPE_FULL) {
         if(app->frame_len != FZ_SCREEN_BYTES) {
+            FURI_LOG_D(TAG, "full frame with length %u", app->frame_len);
             app->frame_errors++;
             return;
         }
@@ -176,6 +182,7 @@ static void deauth_apply_frame(DeauthApp* app) {
         pixels = app->frame_payload;
     } else { // FZ_FRAME_TYPE_PAGES
         if(app->frame_len < 3) {
+            FURI_LOG_D(TAG, "page frame too short: %u", app->frame_len);
             app->frame_errors++;
             return;
         }
@@ -184,6 +191,8 @@ static void deauth_apply_frame(DeauthApp* app) {
         pixels = app->frame_payload + 2;
         if(page_first > page_last || page_last >= FZ_SCREEN_PAGES ||
            app->frame_len != 2u + (page_last - page_first + 1u) * FZ_SCREEN_WIDTH) {
+            FURI_LOG_D(
+                TAG, "page frame %u..%u, length %u", page_first, page_last, app->frame_len);
             app->frame_errors++;
             return;
         }
@@ -212,7 +221,12 @@ static void deauth_apply_frame(DeauthApp* app) {
             model->frames = app->frames;
             model->frame_errors = app->frame_errors + app->isr_dropped;
         },
-        true);
+        false); // the poll timer asks for the redraw, see below
+
+    /* The module can send ten or more frames a second. Redrawing on every one
+     * of them would keep the GUI thread copying the screen instead of letting
+     * this thread drain the serial buffer, so redraws are coalesced. */
+    app->redraw_pending = true;
 }
 
 /* Frame parser. Anything that is not a well-formed frame is dropped and the
@@ -240,6 +254,7 @@ static void deauth_parse_byte(DeauthApp* app, uint8_t byte) {
             app->frame_checksum = byte;
             app->stage = DeauthFrameLenLo;
         } else {
+            FURI_LOG_D(TAG, "unknown frame type 0x%02X", byte);
             app->frame_errors++;
             app->stage = DeauthFrameWaitMagic0;
         }
@@ -255,6 +270,7 @@ static void deauth_parse_byte(DeauthApp* app, uint8_t byte) {
         app->frame_len |= (uint16_t)byte << 8;
         app->frame_checksum ^= byte;
         if(app->frame_len == 0 || app->frame_len > FZ_FRAME_MAX_PAYLOAD) {
+            FURI_LOG_D(TAG, "frame length %u out of range", app->frame_len);
             app->frame_errors++;
             app->stage = DeauthFrameWaitMagic0;
         } else {
@@ -422,6 +438,9 @@ static void deauth_poll_timer_callback(void* context) {
     }
 
     uint32_t errors = app->frame_errors + app->isr_dropped;
+    bool redraw = app->redraw_pending;
+    app->redraw_pending = false;
+
     with_view_model(
         app->view,
         DeauthModel * model,
@@ -429,7 +448,7 @@ static void deauth_poll_timer_callback(void* context) {
             model->frames = app->frames;
             model->frame_errors = errors;
         },
-        false);
+        redraw);
 }
 
 // GUI thread. Gets the locked model, never the app.

@@ -19,6 +19,15 @@
 #define FLIPPER_SCREEN_LINK_FULL_FRAME_INTERVAL_MS 2000
 #endif
 
+#ifndef FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS
+/* A full frame is 1030 bytes, which takes 45 ms at 230400 baud, so a sketch that
+ * redraws an animation as fast as it can would otherwise fill the link and leave
+ * the Flipper no time to parse. Changes that are skipped are not lost: the
+ * comparison against the shadow buffer only runs when a frame is actually sent,
+ * so they go out with the next one. */
+#define FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS 50
+#endif
+
 class FlipperScreenLink {
   public:
     /* shadow points at FZ_SCREEN_BYTES of scratch memory used to work out which
@@ -43,6 +52,10 @@ class FlipperScreenLink {
      * FLIPPER_SCREEN_LINK_FULL_FRAME_INTERVAL_MS. Returns true if anything was
      * sent. */
     bool mirror(const uint8_t* framebuffer) {
+        if ((uint32_t)(millis() - _lastFrame) < FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS) {
+            return false;
+        }
+
         if (_shadow == NULL) { // no dirty tracking: send everything
             sendFrame(FZ_FRAME_TYPE_FULL, NULL, 0, framebuffer, FZ_SCREEN_BYTES);
             _lastFullFrame = millis();
@@ -109,11 +122,13 @@ class FlipperScreenLink {
         _out.write(pixels, (size_t)pixelLen);
 
         _out.write(&checksum, (size_t)1);
+        _lastFrame = millis();
     }
 
     Stream& _out;
     uint8_t* _shadow;
     uint32_t _lastFullFrame = 0;
+    uint32_t _lastFrame = 0;
 };
 
 #endif /* FLIPPER_SCREEN_LINK_H */

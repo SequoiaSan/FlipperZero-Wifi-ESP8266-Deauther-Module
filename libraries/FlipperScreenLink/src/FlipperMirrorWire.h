@@ -85,8 +85,9 @@ class FlipperMirrorWire : public Stream {
     int peek() override { return -1; }
     void flush() override {}
 
-    /* Call from loop() only if your driver writes page by page and you want the
-     * idle flush; a driver that sets a window and fills it needs nothing. */
+    /* Call from loop() if your driver writes page by page: it sends a screen
+     * that has gone quiet, and retries one the link was too busy to take. A
+     * driver that sets a window and fills it needs nothing. */
     void update() {
         if (_dirty && (uint32_t)(millis() - _lastData) >= FLIPPER_MIRROR_WIRE_IDLE_FLUSH_MS) {
             send();
@@ -207,8 +208,12 @@ class FlipperMirrorWire : public Stream {
                     } else {
                         _page++;
                     }
-                } else {
-                    send(); // page mode: one page per window
+                } else if (_page >= FZ_SCREEN_PAGES - 1) {
+                    /* Page mode: the driver sets one page at a time, so wait for
+                     * the sweep to reach the last page and send the screen in
+                     * one go. A driver that touches only some pages, and so
+                     * never reaches page 7, is covered by update(). */
+                    send();
                 }
             } else {
                 _column++;
@@ -218,15 +223,20 @@ class FlipperMirrorWire : public Stream {
 
     void send() {
         if (!_dirty) return;
-        _dirty = false;
 
+        bool sent;
         if (_inverted) {
             uint8_t flipped[FZ_SCREEN_BYTES];
             for (uint16_t i = 0; i < FZ_SCREEN_BYTES; i++) flipped[i] = (uint8_t)~_buffer[i];
-            _link.mirror(flipped);
+            sent = _link.mirror(flipped);
         } else {
-            _link.mirror(_buffer);
+            sent = _link.mirror(_buffer);
         }
+
+        // The link rate-limits, so a frame may not have gone out. Stay dirty and
+        // try again from update() or when the next window completes, otherwise
+        // these pixels would never reach the Flipper.
+        if (sent) _dirty = false;
     }
 
     uint8_t _shadow[FZ_SCREEN_BYTES] = { 0 };

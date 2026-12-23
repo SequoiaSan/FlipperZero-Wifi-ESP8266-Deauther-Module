@@ -81,6 +81,7 @@ int main() {
 
     // 2. Horizontal addressing, the Adafruit path.
     for(int i = 0; i < FZ_SCREEN_BYTES; i++) frame[i] = rng() & 0xFF;
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
     write_horizontal(frame);
     assert(!g_wire.empty());
     pump();
@@ -91,6 +92,7 @@ int main() {
 
     // 3. Page addressing, one transmission per page.
     for(int i = 0; i < FZ_SCREEN_BYTES; i++) frame[i] = rng() & 0xFF;
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
     write_page_mode(frame);
     pump();
     assert(memcmp(th_screen(), frame, FZ_SCREEN_BYTES) == 0);
@@ -126,6 +128,7 @@ int main() {
 
     // 6. Writes to another I2C address are ignored once one is named.
     wire.setDisplayAddress(0x3C);
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
     uint32_t frames_before = th_frames();
     wire.beginTransmission(0x3D);
     wire.write((uint8_t)0x40);
@@ -133,6 +136,30 @@ int main() {
     wire.endTransmission();
     assert(g_wire.empty());
     assert(th_frames() == frames_before);
+    checks++;
+
+    // 7. The link rate-limits, and nothing is lost by it: a driver redrawing
+    //    faster than 230400 baud can carry gets its pixels through on the next
+    //    frame rather than dropped.
+    wire.setDisplayAddress(0x3C);
+    const uint8_t uninvert[] = {0xA6};
+    commands(uninvert, sizeof(uninvert));
+    for(int i = 0; i < FZ_SCREEN_BYTES; i++) frame[i] = rng() & 0xFF;
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
+    write_horizontal(frame);
+    pump();
+
+    frame[500] ^= 0xFF;
+    write_horizontal(frame); // same millisecond: too soon for the link
+    assert(g_wire.empty());
+    pump();
+    assert(th_screen()[500] != frame[500]); // not there yet
+
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
+    write_horizontal(frame);
+    pump();
+    assert(memcmp(th_screen(), frame, FZ_SCREEN_BYTES) == 0); // and now it is
+    assert(th_errors() == 0);
     checks++;
 
     printf("wire interception: %d checks passed\n", checks);

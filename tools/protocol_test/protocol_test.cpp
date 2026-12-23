@@ -55,6 +55,7 @@ int main() {
 
     // 2. A one-byte change sends one page only, and still matches.
     disp.buffer[3 * FZ_SCREEN_WIDTH + 7] ^= 0xFF;
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
     disp.display();
     assert(g_wire.size() == FZ_FRAME_HEADER_SIZE + 2 + FZ_SCREEN_WIDTH + 1);
     assert(g_wire[2] == FZ_FRAME_TYPE_PAGES);
@@ -64,6 +65,7 @@ int main() {
     checks++;
 
     // 3. Nothing changed -> nothing on the wire.
+    g_millis += FLIPPER_SCREEN_LINK_MIN_FRAME_INTERVAL_MS;
     disp.display();
     assert(g_wire.empty());
     checks++;
