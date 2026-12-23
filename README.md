@@ -86,9 +86,26 @@ arduino-cli core update-index \
   --additional-urls https://raw.githubusercontent.com/SpacehuhnTech/arduino/main/package_spacehuhn_index.json
 arduino-cli core install deauther:esp8266@2.7.5 \
   --additional-urls https://raw.githubusercontent.com/SpacehuhnTech/arduino/main/package_spacehuhn_index.json
-arduino-cli compile --fqbn deauther:esp8266:generic \
+arduino-cli compile --fqbn deauther:esp8266:generic:eesz=4M1M \
   --build-property "build.extra_flags=-DESP8266 -DFLIPPERZERO_MODULE_SEQUOIA" \
+  --library libraries/FlipperScreenLink \
   --output-dir dist esp8266_deauther
+```
+
+**Set `eesz` to the flash size your module actually has.** Left off, the core builds for a 1 MB
+part and points the SDK at `0xFC000` for the radio calibration data. On a 4 MB module that data
+lives at `0x3FC000`, so the SDK reads an erased sector instead and the firmware dies inside
+`phy_init` with `Exception (28)` in `tx_pwr_backoff`, about two seconds after boot - every time the
+access point comes up. The symptom is a module that announces itself, sends a few good frames and
+then reboots in a loop, which the app reports as "Module crashed". `esptool flash-id` tells you the
+size; use `eesz=4M1M` for a 4 MB part, or `4M` if you want no filesystem.
+
+Flash with an erase first, so the chip regenerates its calibration rather than reusing whatever the
+previous firmware left behind:
+
+```bash
+python -m esptool --port COM6 erase-flash
+python -m esptool --port COM6 write-flash 0x0 dist/esp8266_deauther.ino.bin
 ```
 
 Both builds also run in CI on every push (`.github/workflows/build.yml`), and the `.fap` and `.bin`
@@ -111,8 +128,9 @@ Flipper drives four of the module's button inputs with GPIO lines.
   frame instead of shifting the picture for good.
 * UP/DOWN/OK idle high and are pulled low while pressed. BACK sits on the ESP's GPIO15, which must
   be low while the ESP boots, so that line idles low and is driven high while pressed.
-* Both sides include their own copy of `FlipperZeroWiFiDeauthModuleDefines.h`. The two files must
-  stay identical - change them together.
+* The protocol is defined once, in `libraries/FlipperScreenLink/src/FlipperScreenProtocol.h`. The
+  Flipper app keeps a copy under its own folder because a `.fap` cannot include from outside it;
+  `tools/protocol_test/run.sh` fails if the two drift apart.
 
 # Wiring the module needs
 
