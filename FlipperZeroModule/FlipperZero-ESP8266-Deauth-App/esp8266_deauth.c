@@ -67,7 +67,7 @@
  * up differently can end up transmitting at a fraction of what its sketch asked
  * for, which looks like a steady stream that never parses. Rather than fail
  * silently, try the alternatives in turn until something frames. */
-#define DEAUTH_BAUD_HUNT_MS 3000
+#define DEAUTH_BAUD_HUNT_MS 5000
 
 typedef enum {
     DeauthViewMain,
@@ -401,7 +401,7 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
             app->rx_sample_len = MIN(received, sizeof(app->rx_sample));
             memcpy(app->rx_sample, chunk, app->rx_sample_len);
         }
-        if(app->rx_bytes > 200000 && app->rx_mid_len < sizeof(app->rx_mid)) {
+        if(app->rx_bytes > 8000 && app->rx_mid_len < sizeof(app->rx_mid)) {
             size_t room = sizeof(app->rx_mid) - app->rx_mid_len;
             size_t take = MIN(received, room);
             memcpy(app->rx_mid + app->rx_mid_len, chunk, take);
@@ -470,22 +470,44 @@ static void deauth_module_power(DeauthApp* app, bool on) {
 }
 
 static const uint32_t deauth_baud_rates[] = {
-    FLIPPERZERO_SERIAL_BAUD,
-    FLIPPERZERO_SERIAL_BAUD / 2,
+    FLIPPERZERO_SERIAL_BAUD, // what the module's sketch asks for
+    FLIPPERZERO_SERIAL_BAUD / 2, // its clock running at half what its UART divisor assumes
+    74880, // the ESP8266 boot-ROM rate: the divisor against the bare crystal
+    149760, // 230400 * 26/40, the same crystal ratio applied to the sketch's rate
     FLIPPERZERO_SERIAL_BAUD * 2,
 };
 
-/* Nothing has framed at the current rate: try the next one. */
+/* Nothing has framed at the current rate: try the next one.
+ *
+ * Changing the rate under a running receiver leaves it mid-character and leaves
+ * bytes from the old rate queued, so stop the receiver, re-initialise the port,
+ * throw away what is buffered and start the parser and the statistics clean. */
 static void deauth_baud_next(DeauthApp* app) {
     if(!app->serial) return;
 
     app->baud_index = (app->baud_index + 1) % COUNT_OF(deauth_baud_rates);
     uint32_t baud = deauth_baud_rates[app->baud_index];
-    furi_hal_serial_set_br(app->serial, baud);
+
+    furi_hal_serial_async_rx_stop(app->serial);
+    furi_hal_serial_deinit(app->serial);
+    furi_hal_serial_init(app->serial, baud);
+    furi_hal_serial_async_rx_start(app->serial, deauth_serial_rx_callback, app, true);
+    furi_stream_buffer_reset(app->rx_stream);
 
     app->stage = DeauthFrameWaitMagic0;
     app->handshake_len = 0;
     app->rx_prev = 0;
+
+    /* Per-rate, so each line can be read on its own instead of by differencing. */
+    app->rx_bytes = 0;
+    app->rx_odd = 0;
+    app->rx_sample_len = 0;
+    app->rx_mid_len = 0;
+    app->rx_mid_logged = false;
+    app->isr_dropped = 0;
+    memset(app->rx_hist, 0, sizeof(app->rx_hist));
+    memset(app->rx_magic_variant, 0, sizeof(app->rx_magic_variant));
+
     app->baud_switch_tick = furi_get_tick();
     FURI_LOG_I(TAG, "nothing framed, listening at %lu baud", baud);
 }
@@ -614,13 +636,19 @@ static void deauth_poll_timer_callback(void* context) {
                 for(size_t i = 0; i < 64; i++) {
                     snprintf(hex + i * 3, 4, "%02X ", app->rx_mid[line * 64 + i]);
                 }
-                FURI_LOG_I(TAG, "mid %u: %s", (unsigned)line, hex);
+                FURI_LOG_I(
+                    TAG,
+                    "mid %u at %lu baud: %s",
+                    (unsigned)line,
+                    deauth_baud_rates[app->baud_index],
+                    hex);
             }
         }
 
         FURI_LOG_I(
             TAG,
-            "state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            "%lu baud, state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            deauth_baud_rates[app->baud_index],
             (int)app->state,
             app->rx_bytes,
             app->rx_odd,
