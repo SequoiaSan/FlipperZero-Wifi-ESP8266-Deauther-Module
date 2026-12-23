@@ -127,6 +127,7 @@ typedef struct {
 
     char handshake[DEAUTH_HANDSHAKE_LEN];
     size_t handshake_len;
+    uint32_t handshake_log_tick;
 
     DeauthFrameStage stage;
     uint8_t frame_type;
@@ -137,6 +138,8 @@ typedef struct {
     uint32_t frames;
     uint32_t frame_errors;
     uint32_t last_frame_tick;
+    uint32_t rx_bytes;
+    uint32_t stat_tick;
     bool redraw_pending;
 } DeauthApp;
 
@@ -330,7 +333,19 @@ static void deauth_handshake_line_end(DeauthApp* app) {
         app->handshake_done = true;
         deauth_set_state(app, DeauthStateModuleOutdated);
     } else {
-        FURI_LOG_D(TAG, "unexpected line: %s", app->handshake);
+        /* A module that is already streaming feeds a continuous binary stream
+         * through here, and every non-printable byte ends a "line". Logging each
+         * one is a blocking write to a 115200 CLI, which costs several times
+         * realtime and starves the serial buffer, so the log destroys what it is
+         * measuring. Keep only lines long enough to be a real announcement, at
+         * most two a second. */
+        uint32_t now = furi_get_tick();
+        if(app->handshake_len >= 4 &&
+           (app->handshake_log_tick == 0 ||
+            now - app->handshake_log_tick >= furi_ms_to_ticks(500))) {
+            app->handshake_log_tick = now;
+            FURI_LOG_D(TAG, "unexpected line: %s", app->handshake);
+        }
     }
 
     app->handshake_len = 0;
@@ -358,6 +373,7 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
     size_t received;
 
     while((received = furi_stream_buffer_receive(stream, chunk, sizeof(chunk), 0)) > 0) {
+        app->rx_bytes += received;
         for(size_t i = 0; i < received; i++) {
             if(!app->handshake_done) deauth_parse_handshake_byte(app, chunk[i]);
             deauth_parse_byte(app, chunk[i]);
@@ -435,6 +451,22 @@ static void deauth_poll_timer_callback(void* context) {
        (furi_get_tick() - app->last_frame_tick) > furi_ms_to_ticks(DEAUTH_LINK_TIMEOUT_MS)) {
         FURI_LOG_W(TAG, "no frame for %d ms", DEAUTH_LINK_TIMEOUT_MS);
         deauth_set_state(app, DeauthStateModuleSilent);
+    }
+
+    /* One line every two seconds at info level, so the link can be measured
+     * without the log itself starving the serial buffer. */
+    uint32_t now = furi_get_tick();
+    if(now - app->stat_tick >= furi_ms_to_ticks(2000)) {
+        app->stat_tick = now;
+        FURI_LOG_I(
+            TAG,
+            "state %d, rx %lu bytes, frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            (int)app->state,
+            app->rx_bytes,
+            app->frames,
+            app->frame_errors,
+            app->isr_dropped,
+            (int)app->stage);
     }
 
     uint32_t errors = app->frame_errors + app->isr_dropped;
