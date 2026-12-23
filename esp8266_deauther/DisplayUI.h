@@ -23,7 +23,8 @@
   #include <SPI.h>
   #include "src/esp8266-oled-ssd1306-4.1.0/SH1106Spi.h"
 #elif defined(FLIPPERZERO_SERIAL_OUTPUT)
-  #include "src/flipperzero/FlipperZeroSerial.h"
+  #include "src/esp8266-oled-ssd1306-4.1.0/OLEDDisplay.h"
+  #include <FlipperMirrorDisplay.h>
 #endif /* if defined(SSD1306_I2C) */
 
 #ifdef RTC_DS3231
@@ -102,7 +103,7 @@ class DisplayUI {
 #elif defined(SH1106_SPI)
         SH1106Spi display = SH1106Spi(SPI_RES, SPI_DC, SPI_CS);
 #elif defined(FLIPPERZERO_SERIAL_OUTPUT)
-        FlipperZeroSerial display = FlipperZeroSerial();
+        FlipperMirrorDisplay display = FlipperMirrorDisplay();
 #endif /* if defined(SSD1306_I2C) */
 
         const uint8_t maxLen           = 18;

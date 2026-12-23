@@ -10,7 +10,7 @@ extern "C" {
   #include "user_interface.h"
 }
 
-#include "FlipperZeroWiFiDeauthModuleDefines.h"
+#include <FlipperScreenProtocol.h>
 
 #include "EEPROMHelper.h"
 

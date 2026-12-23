@@ -1,6 +1,13 @@
-// Round-trip test: the module's real encoder (FlipperZeroSerial.h) feeding the
-// app's real frame parser (esp8266_deauth.c), both compiled for the host.
-#include "FlipperZeroSerial_host.h"
+// Round-trip test: the module's real encoder (FlipperScreenLink, through its
+// OLEDDisplay front-end) feeding the app's real frame parser (esp8266_deauth.c),
+// both compiled for the host.
+#include "esp_side.h"
+
+std::vector<uint8_t> g_wire;
+uint32_t g_millis = 0;
+SerialStub Serial;
+
+#include "FlipperMirrorDisplay.h"
 
 #include <cassert>
 #include <cstdio>
@@ -27,7 +34,7 @@ static void pump() {
 }
 
 int main() {
-    FlipperZeroSerial disp;
+    FlipperMirrorDisplay disp;
     std::mt19937 rng(1234);
     int checks = 0;
 
@@ -83,7 +90,7 @@ int main() {
     pump();
     assert(th_frames() == frames_before);
     assert(th_errors() == 1);
-    g_millis += FLIPPERZERO_FULL_FRAME_INTERVAL_MS;
+    g_millis += FLIPPER_SCREEN_LINK_FULL_FRAME_INTERVAL_MS;
     disp.display();
     pump();
     assert(memcmp(th_screen(), disp.buffer, FZ_SCREEN_BYTES) == 0);

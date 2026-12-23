@@ -50,9 +50,17 @@ jobs:
         run: |
           arduino-cli compile \
             --fqbn deauther:esp8266:generic \
+            --library libraries/FlipperScreenLink \
             --build-property "build.extra_flags=-DESP8266 -DFLIPPERZERO_MODULE_SEQUOIA" \
             --output-dir dist \
             esp8266_deauther
+
+      - name: Compile the library's example
+        run: |
+          arduino-cli compile \
+            --fqbn deauther:esp8266:generic \
+            --library libraries/FlipperScreenLink \
+            libraries/FlipperScreenLink/examples/MirrorAnyI2CDisplay
 
       - name: Upload .bin
         uses: actions/upload-artifact@v4

@@ -1,13 +1,13 @@
-/* Shared definitions for the Flipper Zero <-> ESP8266 deauther module link.
+/* The wire protocol between a Flipper Zero app and a module that mirrors its
+ * display to it. Plain C, included by both sides.
  *
- * This file exists twice, once per side of the link:
- *   FlipperZeroModule/FlipperZero-ESP8266-Deauth-App/FlipperZeroWiFiDeauthModuleDefines.h
- *   esp8266_deauther/FlipperZeroWiFiDeauthModuleDefines.h
- * The two copies must stay byte-identical - change them together.
+ * This is the single source of truth. The Flipper app and the deauther sketch
+ * each keep a copy under the name FlipperZeroWiFiDeauthModuleDefines.h; CI
+ * checks that the copies still match this file.
  */
 
-#ifndef FLIPPERZERO_WIFI_DEAUTH_MODULE_DEFINES_H
-#define FLIPPERZERO_WIFI_DEAUTH_MODULE_DEFINES_H
+#ifndef FLIPPER_SCREEN_PROTOCOL_H
+#define FLIPPER_SCREEN_PROTOCOL_H
 
 /* ===== Handshake ===== *
  * The module sends this string, terminated by '\n', once after boot. The app
@@ -56,4 +56,4 @@
 #define FZ_FRAME_HEADER_SIZE 5
 #define FZ_FRAME_MAX_PAYLOAD (2 + FZ_SCREEN_BYTES)
 
-#endif /* FLIPPERZERO_WIFI_DEAUTH_MODULE_DEFINES_H */
+#endif /* FLIPPER_SCREEN_PROTOCOL_H */

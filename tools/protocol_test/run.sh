@@ -16,15 +16,8 @@ esp="$root/esp8266_deauther"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# Both sides are used as they are shipped; only the includes are redirected.
+# Every file under test is used as it is shipped; only the includes are redirected.
 cp "$app/FlipperZeroWiFiDeauthModuleDefines.h" "$work/defines.h"
-cmp -s "$app/FlipperZeroWiFiDeauthModuleDefines.h" \
-       "$esp/FlipperZeroWiFiDeauthModuleDefines.h" ||
-    { echo "the two copies of FlipperZeroWiFiDeauthModuleDefines.h differ" >&2; exit 1; }
-
-sed -e 's#include "../esp8266-oled-ssd1306-4.1.0/OLEDDisplay.h"#include "esp_side.h"#' \
-    -e 's#include "../../FlipperZeroWiFiDeauthModuleDefines.h"#include "defines.h"#' \
-    "$esp/src/flipperzero/FlipperZeroSerial.h" > "$work/FlipperZeroSerial_host.h"
 
 sed -e 's@#include <furi.h>@#include "furi_stubs.h"@' \
     -e '/#include <furi_hal.h>/d' \
@@ -36,10 +29,32 @@ sed -e 's@#include <furi.h>@#include "furi_stubs.h"@' \
 cat "$here/test_hooks.c" >> "$work/app_host.c"
 
 cp "$here/esp_side.h" "$here/furi_stubs.h" "$here/protocol_test.cpp" "$work/"
+cp "$here/arduino_stubs.h" "$here/wire_test.cpp" "$work/"
+cp "$root/libraries/FlipperScreenLink/src/FlipperScreenLink.h" \
+   "$root/libraries/FlipperScreenLink/src/FlipperMirrorWire.h" \
+   "$root/libraries/FlipperScreenLink/src/FlipperMirrorDisplay.h" "$work/"
+# The library owns the protocol; both copies on the link must match it.
+for copy in "$app/FlipperZeroWiFiDeauthModuleDefines.h"; do
+    diff <(grep -v "^ \*\|^/\*\|^#ifndef FLIPPER\|^#define FLIPPER_SCREEN_PROTOCOL_H\|^#define FLIPPERZERO_WIFI\|^#endif" \
+               "$root/libraries/FlipperScreenLink/src/FlipperScreenProtocol.h") \
+         <(grep -v "^ \*\|^/\*\|^#ifndef FLIPPER\|^#define FLIPPER_SCREEN_PROTOCOL_H\|^#define FLIPPERZERO_WIFI\|^#endif" \
+               "$copy") > /dev/null ||
+        { echo "$copy has drifted from libraries/FlipperScreenLink/src/FlipperScreenProtocol.h" >&2; exit 1; }
+done
+sed -e 's@#include "FlipperScreenProtocol.h"@#include "defines.h"@' \
+    -i "$work/FlipperScreenLink.h"
+
+# Arduino.h and Stream.h come from the stubs, not from a core.
+printf '#pragma once\n#include "arduino_stubs.h"\n' > "$work/Arduino.h"
+cp "$work/Arduino.h" "$work/Stream.h"
 
 cd "$work"
 # -Wno-format: uint32_t is 'unsigned long' on the Flipper and 'unsigned int' here.
 gcc -std=gnu11 -O1 -Wall -Wextra -Wno-format -Wno-unused-function -Wno-unused-variable -c app_host.c -o app_host.o
-g++ -std=c++17 -O1 -Wall -Wextra -c protocol_test.cpp -o protocol_test.o
+g++ -std=c++17 -O1 -Wall -Wextra -I. -c protocol_test.cpp -o protocol_test.o
 g++ -o protocol_test protocol_test.o app_host.o
 ./protocol_test
+
+g++ -std=c++17 -O1 -Wall -Wextra -I. -c wire_test.cpp -o wire_test.o
+g++ -o wire_test wire_test.o app_host.o
+./wire_test
