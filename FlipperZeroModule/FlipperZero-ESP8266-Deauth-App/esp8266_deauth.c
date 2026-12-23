@@ -37,6 +37,13 @@
 #define DEAUTH_POLL_PERIOD_MS 100
 #define DEAUTH_HANDSHAKE_LEN 32
 
+/* The handshake is sent once, when the module boots. If the app starts while the
+ * module is already running - it is powered over its own USB, or the 5 V rail was
+ * already on - that line is long gone. This many good frames in a row are proof
+ * enough on their own: a frame carries the magic, a length and a checksum, and
+ * the old unframed firmware cannot produce one. */
+#define DEAUTH_FRAMES_IMPLY_LINK 2
+
 /* 1: power the module from pin 1 (5 V OTG) while the app runs.
  * 0: the module is powered externally. */
 #define DEAUTH_ENABLE_MODULE_POWER 1
@@ -185,6 +192,14 @@ static void deauth_apply_frame(DeauthApp* app) {
     size_t offset = (size_t)page_first * FZ_SCREEN_WIDTH;
     size_t length = (size_t)(page_last - page_first + 1) * FZ_SCREEN_WIDTH;
     app->frames++;
+
+    if(!app->handshake_done && app->frames >= DEAUTH_FRAMES_IMPLY_LINK) {
+        FURI_LOG_I(TAG, "no handshake, but %lu good frames: module is up", app->frames);
+        app->handshake_done = true;
+        app->handshake_len = 0;
+        deauth_set_state(app, DeauthStateModuleActive);
+    }
+
     app->last_frame_tick = furi_get_tick();
     if(app->state == DeauthStateModuleSilent) deauth_set_state(app, DeauthStateModuleActive);
 

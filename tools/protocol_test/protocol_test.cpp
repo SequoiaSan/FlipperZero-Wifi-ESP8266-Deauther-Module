@@ -147,6 +147,24 @@ int main() {
     assert(th_handshake_done() && th_state() == th_state_active());
     checks++;
 
+    // 9. A module that is already running when the app starts: its one-shot
+    //    handshake is long gone, so good frames alone must bring the link up.
+    th_reset();
+    g_wire.clear();
+    for(int i = 0; i < FZ_SCREEN_BYTES; i++) disp.buffer[i] = rng() & 0xFF;
+    g_millis += 100000;
+    disp.display(); // frame 1
+    pump();
+    assert(!th_handshake_done()); // one frame is not yet proof
+    disp.buffer[10] ^= 0xFF;
+    g_millis += 50;
+    disp.display(); // frame 2
+    pump();
+    assert(th_handshake_done() && th_state() == th_state_active());
+    assert(memcmp(th_screen(), disp.buffer, FZ_SCREEN_BYTES) == 0);
+    assert(th_errors() == 0);
+    checks++;
+
     printf("protocol round-trip: %d checks passed\n", checks);
     return 0;
 }
