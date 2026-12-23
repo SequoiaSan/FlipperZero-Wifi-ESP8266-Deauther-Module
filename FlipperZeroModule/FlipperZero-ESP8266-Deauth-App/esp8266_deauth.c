@@ -142,6 +142,12 @@ typedef struct {
     uint32_t stat_tick;
     uint8_t rx_sample[16]; // a peek at the stream, for the heartbeat
     size_t rx_sample_len;
+    uint32_t rx_odd; // bytes with bit 0 set: zero over megabytes means a stuck LSB
+    uint32_t rx_masked_magic; // 0xA4 0x5A: the frame magic with bit 0 forced low
+    uint8_t rx_first[64]; // the first bytes after the port opens: the boot banner
+    size_t rx_first_len;
+    bool rx_first_logged;
+    uint8_t rx_prev;
     bool redraw_pending;
 } DeauthApp;
 
@@ -380,6 +386,19 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
             app->rx_sample_len = MIN(received, sizeof(app->rx_sample));
             memcpy(app->rx_sample, chunk, app->rx_sample_len);
         }
+        if(app->rx_first_len < sizeof(app->rx_first)) {
+            size_t room = sizeof(app->rx_first) - app->rx_first_len;
+            size_t take = MIN(received, room);
+            memcpy(app->rx_first + app->rx_first_len, chunk, take);
+            app->rx_first_len += take;
+        }
+        for(size_t i = 0; i < received; i++) {
+            if(chunk[i] & 1) app->rx_odd++;
+            /* The magic as it would arrive with bit 0 of every byte forced low.
+             * 0xA5 becomes 0xA4; 0x5A is already even. */
+            if(app->rx_prev == 0xA4 && chunk[i] == 0x5A) app->rx_masked_magic++;
+            app->rx_prev = chunk[i];
+        }
         for(size_t i = 0; i < received; i++) {
             if(!app->handshake_done) deauth_parse_handshake_byte(app, chunk[i]);
             deauth_parse_byte(app, chunk[i]);
@@ -476,11 +495,30 @@ static void deauth_poll_timer_callback(void* context) {
             app->rx_sample_len = 0; // take a fresh one for the next heartbeat
         }
 
+        /* The first bytes after the port opened. If the module cold-booted with
+         * the app already listening, its announcement is in here - and if a bit
+         * is being lost on the way in, this is where it shows as text. */
+        if(!app->rx_first_logged && app->rx_first_len >= sizeof(app->rx_first)) {
+            app->rx_first_logged = true;
+            char hex[sizeof(app->rx_first) * 3 + 1];
+            char ascii[sizeof(app->rx_first) + 1];
+            for(size_t i = 0; i < app->rx_first_len; i++) {
+                snprintf(hex + i * 3, 4, "%02X ", app->rx_first[i]);
+                uint8_t b = app->rx_first[i];
+                ascii[i] = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
+            }
+            ascii[app->rx_first_len] = '\0';
+            FURI_LOG_I(TAG, "first bytes: %s", hex);
+            FURI_LOG_I(TAG, "first bytes as text: %s", ascii);
+        }
+
         FURI_LOG_I(
             TAG,
-            "state %d, rx %lu bytes, frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            "state %d, rx %lu bytes (%lu odd, %lu masked magic), frames %lu, bad frames %lu, isr drops %lu, stage %d",
             (int)app->state,
             app->rx_bytes,
+            app->rx_odd,
+            app->rx_masked_magic,
             app->frames,
             app->frame_errors,
             app->isr_dropped,
