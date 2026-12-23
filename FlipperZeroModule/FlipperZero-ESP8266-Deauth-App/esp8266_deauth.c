@@ -69,6 +69,17 @@
  * silently, try the alternatives in turn until something frames. */
 #define DEAUTH_BAUD_HUNT_MS 5000
 
+/* Two rates, and the second is not a guess at the module's data rate: when an
+ * ESP8266 panics, its postmortem handler prints the exception and a stack dump
+ * at the core's debug rate, whatever the sketch set. So listening there tells a
+ * crashed module from a silent one. */
+#define DEAUTH_BAUD_CRASH_DUMP 115200
+
+static const uint32_t deauth_baud_rates[] = {
+    FLIPPERZERO_SERIAL_BAUD,
+    DEAUTH_BAUD_CRASH_DUMP,
+};
+
 typedef enum {
     DeauthViewMain,
 } DeauthViewId;
@@ -79,6 +90,7 @@ typedef enum {
     DeauthStateModuleActive, // mirroring the module's screen
     DeauthStateModuleSilent, // handshake seen, but the frames stopped
     DeauthStateModuleOutdated, // module speaks the old, unframed protocol
+    DeauthStateModuleCrashed, // the module is panicking and dumping its stack
     DeauthStateSerialBusy, // another app holds the UART
 } DeauthState;
 
@@ -160,6 +172,10 @@ typedef struct {
     size_t rx_first_len;
     bool rx_first_logged;
     uint8_t rx_prev;
+    char crash_line[96]; // a line of the module's postmortem output
+    size_t crash_line_len;
+    uint32_t crash_dump_lines;
+    uint32_t crash_log_tick;
     uint8_t baud_index;
     uint32_t baud_switch_tick;
     uint32_t rx_hist[256]; // value histogram: real screen content spreads, a waveform does not
@@ -388,6 +404,51 @@ static void deauth_parse_handshake_byte(DeauthApp* app, uint8_t byte) {
     app->handshake[app->handshake_len++] = (char)byte;
 }
 
+/* A postmortem stack dump is a run of "3fffeb40:  xxxxxxxx xxxxxxxx ..." lines.
+ * Seeing several of them is proof the module is panicking rather than quiet. */
+static bool deauth_line_is_dump_address(const char* line, size_t len) {
+    if(len < 10 || line[8] != ':') return false;
+    for(size_t i = 0; i < 8; i++) {
+        if(!isxdigit((unsigned char)line[i])) return false;
+    }
+    return true;
+}
+
+static void deauth_crash_line_end(DeauthApp* app) {
+    size_t len = app->crash_line_len;
+    app->crash_line_len = 0;
+    if(len < 6) return;
+    app->crash_line[len] = '\0';
+
+    if(deauth_line_is_dump_address(app->crash_line, len)) {
+        app->crash_dump_lines++;
+        if(app->crash_dump_lines >= 3 && app->state != DeauthStateModuleCrashed) {
+            FURI_LOG_W(TAG, "module is dumping its stack: it has crashed");
+            deauth_set_state(app, DeauthStateModuleCrashed);
+        }
+        return;
+    }
+
+    /* Everything else at this rate is the part worth reading: the exception
+     * line, epc1, the reset cause, the boot banner. */
+    uint32_t now = furi_get_tick();
+    if(app->crash_log_tick == 0 || now - app->crash_log_tick >= furi_ms_to_ticks(100)) {
+        app->crash_log_tick = now;
+        FURI_LOG_I(TAG, "module says: %s", app->crash_line);
+    }
+}
+
+static void deauth_parse_crash_byte(DeauthApp* app, uint8_t byte) {
+    if(byte < 0x20 || byte >= 0x7F) {
+        deauth_crash_line_end(app);
+        return;
+    }
+    if(app->crash_line_len >= sizeof(app->crash_line) - 1) {
+        deauth_crash_line_end(app);
+    }
+    app->crash_line[app->crash_line_len++] = (char)byte;
+}
+
 // Level-triggered: called while the stream buffer holds data, so drain it.
 static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context) {
     DeauthApp* app = context;
@@ -423,8 +484,12 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
             app->rx_prev = chunk[i];
         }
         for(size_t i = 0; i < received; i++) {
-            if(!app->handshake_done) deauth_parse_handshake_byte(app, chunk[i]);
-            deauth_parse_byte(app, chunk[i]);
+            if(deauth_baud_rates[app->baud_index] == DEAUTH_BAUD_CRASH_DUMP) {
+                deauth_parse_crash_byte(app, chunk[i]);
+            } else {
+                if(!app->handshake_done) deauth_parse_handshake_byte(app, chunk[i]);
+                deauth_parse_byte(app, chunk[i]);
+            }
         }
     }
 }
@@ -469,13 +534,6 @@ static void deauth_module_power(DeauthApp* app, bool on) {
 #endif
 }
 
-static const uint32_t deauth_baud_rates[] = {
-    FLIPPERZERO_SERIAL_BAUD, // what the module's sketch asks for
-    FLIPPERZERO_SERIAL_BAUD / 2, // its clock running at half what its UART divisor assumes
-    74880, // the ESP8266 boot-ROM rate: the divisor against the bare crystal
-    149760, // 230400 * 26/40, the same crystal ratio applied to the sketch's rate
-    FLIPPERZERO_SERIAL_BAUD * 2,
-};
 
 /* Nothing has framed at the current rate: try the next one.
  *
@@ -497,6 +555,8 @@ static void deauth_baud_next(DeauthApp* app) {
     app->stage = DeauthFrameWaitMagic0;
     app->handshake_len = 0;
     app->rx_prev = 0;
+    app->crash_line_len = 0;
+    app->crash_dump_lines = 0;
 
     /* Per-rate, so each line can be read on its own instead of by differencing. */
     app->rx_bytes = 0;
@@ -547,6 +607,7 @@ static void deauth_poll_timer_callback(void* context) {
     /* A module that transmits at another rate gives a stream that never frames.
      * Keep moving through the candidates until one of them does. */
     if(!app->handshake_done && app->frames == 0 && app->rx_bytes > 0 &&
+       app->state != DeauthStateModuleCrashed &&
        (furi_get_tick() - app->baud_switch_tick) > furi_ms_to_ticks(DEAUTH_BAUD_HUNT_MS)) {
         deauth_baud_next(app);
     }
@@ -728,6 +789,15 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
             canvas, 64, 36, AlignCenter, AlignCenter, "Reflash the ESP8266 with the");
         canvas_draw_str_aligned(
             canvas, 64, 46, AlignCenter, AlignCenter, "sketch from this release");
+        break;
+
+    case DeauthStateModuleCrashed:
+        canvas_draw_str_aligned(canvas, 64, 20, AlignCenter, AlignCenter, "Module crashed");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(
+            canvas, 64, 36, AlignCenter, AlignCenter, "It is dumping its stack and");
+        canvas_draw_str_aligned(
+            canvas, 64, 46, AlignCenter, AlignCenter, "rebooting. Check its power.");
         break;
 
     case DeauthStateSerialBusy:
