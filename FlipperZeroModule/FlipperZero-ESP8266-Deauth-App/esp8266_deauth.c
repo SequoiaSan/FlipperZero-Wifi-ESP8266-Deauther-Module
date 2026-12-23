@@ -429,8 +429,19 @@ static void deauth_crash_line_end(DeauthApp* app) {
         return;
     }
 
-    /* Everything else at this rate is the part worth reading: the exception
-     * line, epc1, the reset cause, the boot banner. */
+    /* Everything else at this rate is the part worth reading, and the lines that
+     * actually name the fault arrive in the same breath as the decoder banner.
+     * Rate-limiting them equally loses the one line that matters, so these are
+     * always logged and the rest only when the budget allows. */
+    static const char* const interesting[] = {
+        "xception", "epc1", "excvaddr", "rst cause", "wdt", "Fatal", "Panic", "abort"};
+    for(size_t i = 0; i < COUNT_OF(interesting); i++) {
+        if(strstr(app->crash_line, interesting[i])) {
+            FURI_LOG_W(TAG, "module says: %s", app->crash_line);
+            return;
+        }
+    }
+
     uint32_t now = furi_get_tick();
     if(app->crash_log_tick == 0 || now - app->crash_log_tick >= furi_ms_to_ticks(100)) {
         app->crash_log_tick = now;
