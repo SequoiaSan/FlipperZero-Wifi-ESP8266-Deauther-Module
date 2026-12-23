@@ -140,6 +140,8 @@ typedef struct {
     uint32_t last_frame_tick;
     uint32_t rx_bytes;
     uint32_t stat_tick;
+    uint8_t rx_sample[16]; // a peek at the stream, for the heartbeat
+    size_t rx_sample_len;
     bool redraw_pending;
 } DeauthApp;
 
@@ -374,6 +376,10 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
 
     while((received = furi_stream_buffer_receive(stream, chunk, sizeof(chunk), 0)) > 0) {
         app->rx_bytes += received;
+        if(app->rx_sample_len == 0) {
+            app->rx_sample_len = MIN(received, sizeof(app->rx_sample));
+            memcpy(app->rx_sample, chunk, app->rx_sample_len);
+        }
         for(size_t i = 0; i < received; i++) {
             if(!app->handshake_done) deauth_parse_handshake_byte(app, chunk[i]);
             deauth_parse_byte(app, chunk[i]);
@@ -458,6 +464,18 @@ static void deauth_poll_timer_callback(void* context) {
     uint32_t now = furi_get_tick();
     if(now - app->stat_tick >= furi_ms_to_ticks(2000)) {
         app->stat_tick = now;
+        /* While nothing has parsed, show what the bytes actually look like: it
+         * separates the real stream read wrong (frame magic present but never
+         * at a byte boundary) from noise (no structure at all). */
+        if(app->frames == 0 && app->rx_sample_len > 0) {
+            char hex[sizeof(app->rx_sample) * 3 + 1];
+            for(size_t i = 0; i < app->rx_sample_len; i++) {
+                snprintf(hex + i * 3, 4, "%02X ", app->rx_sample[i]);
+            }
+            FURI_LOG_I(TAG, "rx sample: %s", hex);
+            app->rx_sample_len = 0; // take a fresh one for the next heartbeat
+        }
+
         FURI_LOG_I(
             TAG,
             "state %d, rx %lu bytes, frames %lu, bad frames %lu, isr drops %lu, stage %d",
