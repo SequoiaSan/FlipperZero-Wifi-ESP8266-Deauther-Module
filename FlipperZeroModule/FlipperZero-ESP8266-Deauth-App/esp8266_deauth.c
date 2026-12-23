@@ -63,6 +63,12 @@
  * frame every 2 s even when its screen does not change. */
 #define DEAUTH_LINK_TIMEOUT_MS 5000
 
+/* The app listens at the protocol's baud rate, but a module whose clock is set
+ * up differently can end up transmitting at a fraction of what its sketch asked
+ * for, which looks like a steady stream that never parses. Rather than fail
+ * silently, try the alternatives in turn until something frames. */
+#define DEAUTH_BAUD_HUNT_MS 3000
+
 typedef enum {
     DeauthViewMain,
 } DeauthViewId;
@@ -154,6 +160,8 @@ typedef struct {
     size_t rx_first_len;
     bool rx_first_logged;
     uint8_t rx_prev;
+    uint8_t baud_index;
+    uint32_t baud_switch_tick;
     uint32_t rx_hist[256]; // value histogram: real screen content spreads, a waveform does not
     bool redraw_pending;
 } DeauthApp;
@@ -461,6 +469,27 @@ static void deauth_module_power(DeauthApp* app, bool on) {
 #endif
 }
 
+static const uint32_t deauth_baud_rates[] = {
+    FLIPPERZERO_SERIAL_BAUD,
+    FLIPPERZERO_SERIAL_BAUD / 2,
+    FLIPPERZERO_SERIAL_BAUD * 2,
+};
+
+/* Nothing has framed at the current rate: try the next one. */
+static void deauth_baud_next(DeauthApp* app) {
+    if(!app->serial) return;
+
+    app->baud_index = (app->baud_index + 1) % COUNT_OF(deauth_baud_rates);
+    uint32_t baud = deauth_baud_rates[app->baud_index];
+    furi_hal_serial_set_br(app->serial, baud);
+
+    app->stage = DeauthFrameWaitMagic0;
+    app->handshake_len = 0;
+    app->rx_prev = 0;
+    app->baud_switch_tick = furi_get_tick();
+    FURI_LOG_I(TAG, "nothing framed, listening at %lu baud", baud);
+}
+
 /* Runs on the event loop: module detection and the error counters. */
 static void deauth_poll_timer_callback(void* context) {
     DeauthApp* app = context;
@@ -491,6 +520,13 @@ static void deauth_poll_timer_callback(void* context) {
        (furi_get_tick() - app->last_frame_tick) > furi_ms_to_ticks(DEAUTH_LINK_TIMEOUT_MS)) {
         FURI_LOG_W(TAG, "no frame for %d ms", DEAUTH_LINK_TIMEOUT_MS);
         deauth_set_state(app, DeauthStateModuleSilent);
+    }
+
+    /* A module that transmits at another rate gives a stream that never frames.
+     * Keep moving through the candidates until one of them does. */
+    if(!app->handshake_done && app->frames == 0 && app->rx_bytes > 0 &&
+       (furi_get_tick() - app->baud_switch_tick) > furi_ms_to_ticks(DEAUTH_BAUD_HUNT_MS)) {
+        deauth_baud_next(app);
     }
 
     /* One line every two seconds at info level, so the link can be measured
@@ -767,7 +803,8 @@ static DeauthApp* deauth_app_alloc(void) {
 
     app->serial = furi_hal_serial_control_acquire(DEAUTH_SERIAL_ID);
     if(app->serial) {
-        furi_hal_serial_init(app->serial, FLIPPERZERO_SERIAL_BAUD);
+        furi_hal_serial_init(app->serial, deauth_baud_rates[0]);
+        app->baud_switch_tick = furi_get_tick();
         furi_hal_serial_async_rx_start(app->serial, deauth_serial_rx_callback, app, true);
     } else {
         FURI_LOG_E(TAG, "serial port is busy");
