@@ -148,6 +148,7 @@ typedef struct {
     size_t rx_first_len;
     bool rx_first_logged;
     uint8_t rx_prev;
+    uint32_t rx_hist[256]; // value histogram: real screen content spreads, a waveform does not
     bool redraw_pending;
 } DeauthApp;
 
@@ -393,6 +394,7 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
             app->rx_first_len += take;
         }
         for(size_t i = 0; i < received; i++) {
+            app->rx_hist[chunk[i]]++;
             if(chunk[i] & 1) app->rx_odd++;
             /* The magic as it would arrive with bit 0 of every byte forced low.
              * 0xA5 becomes 0xA4; 0x5A is already even. */
@@ -510,6 +512,48 @@ static void deauth_poll_timer_callback(void* context) {
             ascii[app->rx_first_len] = '\0';
             FURI_LOG_I(TAG, "first bytes: %s", hex);
             FURI_LOG_I(TAG, "first bytes as text: %s", ascii);
+        }
+
+        /* How many distinct values the stream uses, and the commonest few. A UI
+         * with text on it spreads over scores of values; a periodic waveform
+         * that a UART has locked onto collapses onto a handful. */
+        if(app->frames == 0 && app->rx_bytes > 0) {
+            size_t distinct = 0;
+            for(size_t i = 0; i < 256; i++) {
+                if(app->rx_hist[i]) distinct++;
+            }
+
+            char top[80];
+            size_t at = 0;
+            size_t picked[6];
+            uint32_t picked_count[6];
+            int taken = 0;
+
+            for(int n = 0; n < 6; n++) {
+                size_t best = 0;
+                uint32_t best_count = 0;
+                for(size_t i = 0; i < 256; i++) {
+                    if(app->rx_hist[i] > best_count) {
+                        best_count = app->rx_hist[i];
+                        best = i;
+                    }
+                }
+                if(best_count == 0) break;
+                picked[taken] = best;
+                picked_count[taken] = best_count;
+                taken++;
+                app->rx_hist[best] = 0; // hide it so the next pass finds the next one
+                at += snprintf(
+                    top + at,
+                    sizeof(top) - at,
+                    "%02X:%lu%% ",
+                    (unsigned)best,
+                    (unsigned long)((uint64_t)best_count * 100 / app->rx_bytes));
+            }
+            for(int n = 0; n < taken; n++) {
+                app->rx_hist[picked[n]] = picked_count[n]; // put the counts back
+            }
+            FURI_LOG_I(TAG, "values: %u distinct, top %s", (unsigned)distinct, top);
         }
 
         FURI_LOG_I(
