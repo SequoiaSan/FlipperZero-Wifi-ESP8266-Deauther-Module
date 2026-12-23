@@ -143,7 +143,13 @@ typedef struct {
     uint8_t rx_sample[16]; // a peek at the stream, for the heartbeat
     size_t rx_sample_len;
     uint32_t rx_odd; // bytes with bit 0 set: zero over megabytes means a stuck LSB
-    uint32_t rx_masked_magic; // 0xA4 0x5A: the frame magic with bit 0 forced low
+    /* The frame magic as it would arrive under each way a byte can be mangled:
+     * bit 0 forced low, shifted left one or two, shifted right one. Counting all
+     * of them at once beats testing one theory per round trip. */
+    uint32_t rx_magic_variant[4];
+    uint8_t rx_mid[256]; // a raw window from the middle of the stream
+    size_t rx_mid_len;
+    bool rx_mid_logged;
     uint8_t rx_first[64]; // the first bytes after the port opens: the boot banner
     size_t rx_first_len;
     bool rx_first_logged;
@@ -387,6 +393,12 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
             app->rx_sample_len = MIN(received, sizeof(app->rx_sample));
             memcpy(app->rx_sample, chunk, app->rx_sample_len);
         }
+        if(app->rx_bytes > 200000 && app->rx_mid_len < sizeof(app->rx_mid)) {
+            size_t room = sizeof(app->rx_mid) - app->rx_mid_len;
+            size_t take = MIN(received, room);
+            memcpy(app->rx_mid + app->rx_mid_len, chunk, take);
+            app->rx_mid_len += take;
+        }
         if(app->rx_first_len < sizeof(app->rx_first)) {
             size_t room = sizeof(app->rx_first) - app->rx_first_len;
             size_t take = MIN(received, room);
@@ -396,9 +408,10 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
         for(size_t i = 0; i < received; i++) {
             app->rx_hist[chunk[i]]++;
             if(chunk[i] & 1) app->rx_odd++;
-            /* The magic as it would arrive with bit 0 of every byte forced low.
-             * 0xA5 becomes 0xA4; 0x5A is already even. */
-            if(app->rx_prev == 0xA4 && chunk[i] == 0x5A) app->rx_masked_magic++;
+            if(app->rx_prev == 0xA4 && chunk[i] == 0x5A) app->rx_magic_variant[0]++;
+            if(app->rx_prev == 0x4A && chunk[i] == 0xB4) app->rx_magic_variant[1]++;
+            if(app->rx_prev == 0x94 && chunk[i] == 0x68) app->rx_magic_variant[2]++;
+            if(app->rx_prev == 0x52 && chunk[i] == 0x2D) app->rx_magic_variant[3]++;
             app->rx_prev = chunk[i];
         }
         for(size_t i = 0; i < received; i++) {
@@ -556,13 +569,29 @@ static void deauth_poll_timer_callback(void* context) {
             FURI_LOG_I(TAG, "values: %u distinct, top %s", (unsigned)distinct, top);
         }
 
+        /* A contiguous window from the middle of the stream, so the whole thing
+         * can be taken apart offline instead of one hypothesis per round trip. */
+        if(!app->rx_mid_logged && app->rx_mid_len >= sizeof(app->rx_mid)) {
+            app->rx_mid_logged = true;
+            for(size_t line = 0; line < 4; line++) {
+                char hex[64 * 3 + 1];
+                for(size_t i = 0; i < 64; i++) {
+                    snprintf(hex + i * 3, 4, "%02X ", app->rx_mid[line * 64 + i]);
+                }
+                FURI_LOG_I(TAG, "mid %u: %s", (unsigned)line, hex);
+            }
+        }
+
         FURI_LOG_I(
             TAG,
-            "state %d, rx %lu bytes (%lu odd, %lu masked magic), frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            "state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
             (int)app->state,
             app->rx_bytes,
             app->rx_odd,
-            app->rx_masked_magic,
+            app->rx_magic_variant[0],
+            app->rx_magic_variant[1],
+            app->rx_magic_variant[2],
+            app->rx_magic_variant[3],
             app->frames,
             app->frame_errors,
             app->isr_dropped,
