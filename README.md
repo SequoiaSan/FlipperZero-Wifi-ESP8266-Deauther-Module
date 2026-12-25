@@ -166,8 +166,16 @@ needs the cable that breaks the module. Read the module's own serial instead.
 all: with no cable of its own, the module blinks once and never gets past its bootloader, whether
 the Flipper runs on its battery or on a charger, and the app sits on "Initializing..." for ever.
 With its own USB supply, on the same header, with the Flipper on battery, it starts and the
-mirroring works. So feed the module from its own USB or fit the regulator mentioned under Issues,
-and treat pin 1 as optional rather than as the module's power source.
+mirroring works. Forcing 5 V on from the Flipper's own GPIO settings, rather than letting the app enable it, does not
+help, and neither does pressing the module's reset button afterwards: the LED flashes, so the board
+is powered, and the ESP still never runs. That is the signature of a rail that cannot hold the
+current rather than one that is missing - a brief flash costs almost nothing, and the ESP draws
+tens to hundreds of milliamps the moment it starts.
+
+So feed the module from its own USB or fit the regulator mentioned under Issues,
+and treat pin 1 as optional rather than as the module's power source. The combination that works,
+and the one the mirroring was demonstrated in, is: module on the header, its own USB cable supplying
+it - a phone charger or a power bank will do - and the Flipper on its battery.
 
 If the module has its own supply, set `DEAUTH_ENABLE_MODULE_POWER` to 0 in `esp8266_deauth.c`. The
 app then never energises the rail and leaves pin 1 floating, which is the combination the mirroring
