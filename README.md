@@ -162,6 +162,13 @@ and the app moved from the module's picture to "Module went quiet".
 That makes the module's screen impossible to debug over the Flipper's CLI, because reading the log
 needs the cable that breaks the module. Read the module's own serial instead.
 
+**The module needs its own supply.** On the bench it would not start from the Flipper's 5 V pin at
+all: with no cable of its own, the module blinks once and never gets past its bootloader, whether
+the Flipper runs on its battery or on a charger, and the app sits on "Initializing..." for ever.
+With its own USB supply, on the same header, with the Flipper on battery, it starts and the
+mirroring works. So feed the module from its own USB or fit the regulator mentioned under Issues,
+and treat pin 1 as optional rather than as the module's power source.
+
 If the module has its own supply, set `DEAUTH_ENABLE_MODULE_POWER` to 0 in `esp8266_deauth.c`. The
 app then never energises the rail and leaves pin 1 floating, which is the combination the mirroring
 was first demonstrated in. Left at 1 the app powers the module from the Flipper, which is what a
