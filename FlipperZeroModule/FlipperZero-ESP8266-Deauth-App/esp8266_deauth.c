@@ -69,6 +69,13 @@
  * silently, try the alternatives in turn until something frames. */
 #define DEAUTH_BAUD_HUNT_MS 5000
 
+/* Bench switches for finding out which line stops a module from starting. The
+ * app normally drives the module's four button inputs and the Flipper's UART TX
+ * into the module's RX; set either to 0 to leave those pins high-impedance and
+ * see whether the module then boots. */
+#define DEAUTH_ENABLE_BUTTONS 1
+#define DEAUTH_DRIVE_SERIAL_TX 1
+
 /* Two rates, and the second is not a guess at the module's data rate: when an
  * ESP8266 panics, its postmortem handler prints the exception and a stack dump
  * at the core's debug rate, whatever the sketch set. So listening there tells a
@@ -521,11 +528,16 @@ static void deauth_buttons_init(const DeauthGpioButtons* buttons) {
 }
 
 static void deauth_buttons_deinit(const DeauthGpioButtons* buttons) {
+#if !DEAUTH_ENABLE_BUTTONS
+    UNUSED(buttons);
+    return;
+#else
     deauth_buttons_idle(buttons);
     furi_hal_gpio_init_simple(buttons->up, GpioModeAnalog);
     furi_hal_gpio_init_simple(buttons->down, GpioModeAnalog);
     furi_hal_gpio_init_simple(buttons->ok, GpioModeAnalog);
     furi_hal_gpio_init_simple(buttons->back, GpioModeAnalog);
+#endif
 }
 
 static void deauth_module_power(DeauthApp* app, bool on) {
@@ -889,7 +901,9 @@ static DeauthApp* deauth_app_alloc(void) {
     view_set_previous_callback(app->view, deauth_exit_callback);
     view_dispatcher_add_view(app->view_dispatcher, DeauthViewMain, app->view);
 
+#if DEAUTH_ENABLE_BUTTONS
     deauth_buttons_init(&app->buttons);
+#endif
 
 #if DEAUTH_ENABLE_MODULE_POWER
     app->power = furi_record_open(RECORD_POWER);
@@ -915,6 +929,12 @@ static DeauthApp* deauth_app_alloc(void) {
         furi_hal_serial_init(app->serial, deauth_baud_rates[0]);
         app->baud_switch_tick = furi_get_tick();
         furi_hal_serial_async_rx_start(app->serial, deauth_serial_rx_callback, app, true);
+#if !DEAUTH_DRIVE_SERIAL_TX
+        /* Hand pin 13 back as an input, so the Flipper listens but never drives
+         * the module's RX. Button mirroring still works; only the UART TX stops. */
+        furi_hal_gpio_init_simple(&gpio_usart_tx, GpioModeAnalog);
+        FURI_LOG_I(TAG, "serial TX left high-impedance");
+#endif
     } else {
         FURI_LOG_E(TAG, "serial port is busy");
         app->state = DeauthStateSerialBusy;
