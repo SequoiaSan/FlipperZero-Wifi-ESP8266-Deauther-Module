@@ -147,6 +147,29 @@ has to be soldered for the matching feature to work:
 With detection off the module is powered as soon as the app starts, and the app shows
 "Module went quiet" if no frame arrives for 5 s.
 
+## Powering the module
+
+**Do not use the module while the Flipper is plugged into a computer.** Pin 1 is tied to the
+Flipper's 5 V net, which a USB cable ties to the host's supply, and the module's regulator cannot
+start against it: the ESP8266 runs its bootloader, prints its boot banner and then never reaches
+`setup()` - no handshake, no frames, and no crash to explain it. The app shows "Initializing..."
+for ever. Unplug the Flipper from the computer and the same module, on the same header, starts and
+streams normally. This was measured with the Flipper powered, switched off, and merely charging:
+only the cable matters, and it is the only line bridged between the two boards.
+
+That makes the module's screen impossible to debug over the Flipper's CLI, because reading the log
+needs the cable that breaks the module. Read the module's own serial instead.
+
+If the module has its own supply, set `DEAUTH_ENABLE_MODULE_POWER` to 0 in `esp8266_deauth.c`. The
+app then never energises the rail and leaves pin 1 floating, which is the combination the mirroring
+was first demonstrated in. Left at 1 the app powers the module from the Flipper, which is what a
+module with no other supply needs.
+
+Two more switches exist for the same kind of question. `DEAUTH_ENABLE_BUTTONS` 0 leaves the four
+button pins high-impedance, and `DEAUTH_DRIVE_SERIAL_TX` 0 hands pin 13 back as an input after the
+port is open, so the Flipper listens without driving the module's RX. Both default to 1; they are
+there to take a line out of the picture without lifting it.
+
 **Flashing the module while it sits on the Flipper does not work.** The Flipper's UART TX holds the
 module's RX line, so the ESP's bootloader never hears esptool even though it is in download mode.
 Take the module off the header, or power the Flipper down, before reflashing it.
