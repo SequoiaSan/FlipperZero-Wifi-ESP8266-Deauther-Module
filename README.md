@@ -155,7 +155,9 @@ start against it: the ESP8266 runs its bootloader, prints its boot banner and th
 `setup()` - no handshake, no frames, and no crash to explain it. The app shows "Initializing..."
 for ever. Unplug the Flipper from the computer and the same module, on the same header, starts and
 streams normally. This was measured with the Flipper powered, switched off, and merely charging:
-only the cable matters, and it is the only line bridged between the two boards.
+only the cable matters, and it is the only line bridged between the two boards. It is not a
+start-up problem either: plugging the cable in while the module was mirroring stopped it mid-stream,
+and the app moved from the module's picture to "Module went quiet".
 
 That makes the module's screen impossible to debug over the Flipper's CLI, because reading the log
 needs the cable that breaks the module. Read the module's own serial instead.
