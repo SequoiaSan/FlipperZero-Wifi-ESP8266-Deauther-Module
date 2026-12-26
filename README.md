@@ -162,20 +162,41 @@ and the app moved from the module's picture to "Module went quiet".
 That makes the module's screen impossible to debug over the Flipper's CLI, because reading the log
 needs the cable that breaks the module. Read the module's own serial instead.
 
-**The module needs its own supply.** On the bench it would not start from the Flipper's 5 V pin at
-all: with no cable of its own, the module blinks once and never gets past its bootloader, whether
-the Flipper runs on its battery or on a charger, and the app sits on "Initializing..." for ever.
-With its own USB supply, on the same header, with the Flipper on battery, it starts and the
-mirroring works. Forcing 5 V on from the Flipper's own GPIO settings, rather than letting the app enable it, does not
-help, and neither does pressing the module's reset button afterwards: the LED flashes, so the board
-is powered, and the ESP still never runs. That is the signature of a rail that cannot hold the
-current rather than one that is missing - a brief flash costs almost nothing, and the ESP draws
-tens to hundreds of milliamps the moment it starts.
+**On the bench the module would not start from the Flipper's 5 V pin.** With no cable of its own,
+the module blinks once and never gets past its bootloader, whether the Flipper runs on its battery
+or on a charger, and the app sits on "Initializing..." for ever. With its own USB supply, on the
+same header, with the Flipper on battery, it starts and the mirroring works. Forcing 5 V on from
+the Flipper's own GPIO settings, rather than letting the app enable it, does not help, and neither
+does pressing the module's reset button afterwards: the LED flashes, so the board is powered, and
+the ESP still never runs.
 
-So feed the module from its own USB or fit the regulator mentioned under Issues,
-and treat pin 1 as optional rather than as the module's power source. The combination that works,
-and the one the mirroring was demonstrated in, is: module on the header, its own USB cable supplying
-it - a phone charger or a power bank will do - and the Flipper on its battery.
+It is not the rail running out of current, which is what that looks like at first. The Flipper's
+5 V pin is the charger's VBUS node, driven by the BQ25896's boost converter when there is no cable,
+and the firmware configures that boost at `BOOSTV` 5.062 V with `BOOST_LIM` 1.4 A
+(`lib/drivers/bq25896.c`, `bq25896_init`). Flipper's own documentation rates both pin 1 and pin 9 at
+1.2 A. An ESP8266 peaks at a few hundred milliamps, so the rail is not short of headroom, and the
+"400 mA / USB direct" and "500 mA" figures printed on the diagrams above are old community numbers
+rather than the current ratings.
+
+What the app did get wrong is the order. It drove the four button pins, and the UART TX, before it
+switched the module's rail on. Those are 3.3 V push-pull outputs, and until the rail is up the
+ESP8266 has 0 V on VDD, so each driven pin sits above the chip's absolute maximum of VDD + 0.3 V and
+feeds the die through its clamp diode. The board half-wakes on that leakage - enough for the LED -
+and the power-on reset never sees a clean rise, so the chip never runs. It is also the only
+difference between the two configurations on the bench: a module with its own USB supply is already
+up before the app starts, so the same code is harmless there. The app now enables the rail first,
+waits `DEAUTH_RAIL_SETTLE_MS`, and only then drives anything.
+
+If a module still will not start from pin 1, the app puts the rail's own reading on the screen -
+"5V pin: 5012 mV", and "boost FAULT" if the converter shut itself down - because reading the
+Flipper's log needs the USB cable that stops the module, so the screen is the only instrument left.
+About 5.0 V with no fault means the rail is fine and the problem is on the module's side of the
+header, usually a 5 V or ground contact that is good enough to light the LED and not good enough to
+run a radio. A reading well under 5 V, or a fault, means the rail itself.
+
+The combination that is known to work, and the one the mirroring was first demonstrated in, is:
+module on the header, its own USB cable supplying it - a phone charger or a power bank will do -
+and the Flipper on its battery.
 
 If the module has its own supply, set `DEAUTH_ENABLE_MODULE_POWER` to 0 in `esp8266_deauth.c`. The
 app then never energises the rail and leaves pin 1 floating, which is the combination the mirroring
@@ -187,6 +208,11 @@ button pins high-impedance, and `DEAUTH_DRIVE_SERIAL_TX` 0 hands pin 13 back as 
 port is open, so the Flipper listens without driving the module's RX. Both default to 1; they are
 there to take a line out of the picture without lifting it.
 
+While nothing has parsed, the app cycles through three baud rates every 5 s: the protocol's 230400,
+115200 (where a crashed ESP8266 prints its postmortem, whatever the sketch set) and 74880 (where the
+boot ROM prints its reset banner, because it runs from the 26 MHz crystal before the sketch retunes
+the clock). A module that reaches none of them is not running at all.
+
 **Flashing the module while it sits on the Flipper does not work.** The Flipper's UART TX holds the
 module's RX line, so the ESP's bootloader never hears esptool even though it is in download mode.
 Take the module off the header, or power the Flipper down, before reflashing it.
@@ -195,6 +221,20 @@ Take the module off the header, or power the Flipper down, before reflashing it.
 
 If you have issues with unintended app restart then try to add an AMS1117 voltage regulator on 5V to drop it to 3V3 and feed the module.
 *I would recomend do that*
+
+**The diagram below wires that regulator to the wrong pin.** Its 3.3 V output goes to the module's
+`5V` pad, which is the input of the module's own regulator. That regulator needs its input above its
+output by its dropout voltage, so feeding it 3.3 V leaves about 3.0-3.2 V on the ESP's rail at rest
+and less than that during a transmit burst, which is below the ESP8266's 3.0 V minimum: it produces
+the resets it is meant to prevent. The output belongs on the `3V3` pad instead, bypassing the
+module's regulator. Do not feed both pads, and do not leave the module's USB cable plugged in while
+the `3V3` pad is driven, or two regulators end up fighting over the same rail.
+
+A simpler version of the same idea needs no extra board: the Flipper's pin 9 is 3.3 V, rated 1.2 A,
+and is on before the app starts, so it can feed the module's `3V3` pad directly. That also leaves
+the 5 V boost out of the picture entirely. The one caveat is that pin 9 also powers the microSD
+card, and the firmware drops it briefly when mounting the card or updating itself, which will reset
+the module.
 
 ![image](https://github.com/SequoiaSan/FlipperZero-Wifi-ESP8266-Deauther-Module/blob/FlipperZero-Module-v2/FlipperZeroModule/rep_images/Schematics_2.jpg?raw=true)
 

@@ -67,6 +67,9 @@ static inline size_t furi_stream_buffer_send(FuriStreamBuffer* s, const void* d,
 static inline size_t furi_stream_buffer_receive(FuriStreamBuffer* s, void* d, size_t n, uint32_t t) { (void)s; (void)d; (void)n; (void)t; return 0; }
 static inline uint32_t furi_ms_to_ticks(uint32_t ms) { return ms; }
 static inline uint32_t furi_get_tick(void) { return 0; }
+static inline void furi_delay_ms(uint32_t ms) { (void)ms; }
+static inline float furi_hal_power_get_usb_voltage(void) { return 5.0f; }
+static inline bool furi_hal_power_check_otg_fault(void) { return false; }
 static inline void furi_hal_gpio_init_simple(const GpioPin* p, GpioMode m) { (void)p; (void)m; }
 static inline void furi_hal_gpio_init(const GpioPin* p, GpioMode m, GpioPull u, GpioSpeed s) { (void)p; (void)m; (void)u; (void)s; }
 static inline void furi_hal_gpio_write(const GpioPin* p, bool v) { (void)p; (void)v; }

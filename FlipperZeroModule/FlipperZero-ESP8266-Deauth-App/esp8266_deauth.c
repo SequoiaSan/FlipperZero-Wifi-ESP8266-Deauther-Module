@@ -69,6 +69,11 @@
  * silently, try the alternatives in turn until something frames. */
 #define DEAUTH_BAUD_HUNT_MS 5000
 
+/* How long to let the module's 5 V rail rise before the Flipper drives anything
+ * into it. The charger's boost soft-starts into the module's bulk capacitance,
+ * and the module's own regulator follows it. */
+#define DEAUTH_RAIL_SETTLE_MS 150
+
 /* Bench switches for finding out which line stops a module from starting. The
  * app normally drives the module's four button inputs and the Flipper's UART TX
  * into the module's RX; set either to 0 to leave those pins high-impedance and
@@ -82,9 +87,16 @@
  * crashed module from a silent one. */
 #define DEAUTH_BAUD_CRASH_DUMP 115200
 
+/* The ESP8266's boot ROM prints its reset banner at 74880 baud, because it runs
+ * from the 26 MHz crystal before the sketch retunes the clock. That banner names
+ * the reset cause, so it tells a chip that boots and dies from one that never
+ * starts - which is the difference the 5 V question turns on. */
+#define DEAUTH_BAUD_BOOT_ROM 74880
+
 static const uint32_t deauth_baud_rates[] = {
     FLIPPERZERO_SERIAL_BAUD,
     DEAUTH_BAUD_CRASH_DUMP,
+    DEAUTH_BAUD_BOOT_ROM,
 };
 
 typedef enum {
@@ -107,6 +119,8 @@ typedef struct {
     bool screen_valid;
     uint32_t frames;
     uint32_t frame_errors;
+    uint16_t rail_mv; // Flipper 5 V pin, as the charger measures it
+    bool rail_fault; // the boost reported a fault and shut itself down
 } DeauthModel;
 
 typedef enum {
@@ -146,6 +160,8 @@ typedef struct {
     volatile uint32_t isr_dropped;
 
     // App thread only.
+    uint16_t rail_mv;
+    bool rail_fault;
     DeauthState state;
     bool module_attached;
     bool handshake_done;
@@ -640,6 +656,14 @@ static void deauth_poll_timer_callback(void* context) {
     uint32_t now = furi_get_tick();
     if(now - app->stat_tick >= furi_ms_to_ticks(2000)) {
         app->stat_tick = now;
+
+        /* What the 5 V pin is actually doing. Reading the Flipper's log needs the
+         * USB cable that stops the module, so the only instrument left is the
+         * screen: put the rail on it. The charger measures its own VBUS node,
+         * which is the node pin 1 sits on, and latches a fault if the boost shut
+         * down. A healthy rail reads about 5.0 V with no fault. */
+        app->rail_mv = (uint16_t)(furi_hal_power_get_usb_voltage() * 1000.0f);
+        app->rail_fault = furi_hal_power_check_otg_fault();
         /* While nothing has parsed, show what the bytes actually look like: it
          * separates the real stream read wrong (frame magic present but never
          * at a byte boundary) from noise (no structure at all). */
@@ -731,8 +755,10 @@ static void deauth_poll_timer_callback(void* context) {
 
         FURI_LOG_I(
             TAG,
-            "%lu baud, state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            "%lu baud, rail %u mV%s, state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
             deauth_baud_rates[app->baud_index],
+            (unsigned)app->rail_mv,
+            app->rail_fault ? " FAULT" : "",
             (int)app->state,
             app->rx_bytes,
             app->rx_odd,
@@ -756,8 +782,24 @@ static void deauth_poll_timer_callback(void* context) {
         {
             model->frames = app->frames;
             model->frame_errors = errors;
+            model->rail_mv = app->rail_mv;
+            model->rail_fault = app->rail_fault;
         },
         redraw);
+}
+
+/* The rail, on the screen. The Flipper's log is out of reach whenever the module
+ * is the thing in question, because reading it needs the USB cable that stops the
+ * module, so this is the one place a reading can be taken from. */
+static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
+    char buf[40];
+    canvas_set_font(canvas, FontSecondary);
+    if(model->rail_fault) {
+        snprintf(buf, sizeof(buf), "5V pin: %u mV, boost FAULT", (unsigned)model->rail_mv);
+    } else {
+        snprintf(buf, sizeof(buf), "5V pin: %u mV", (unsigned)model->rail_mv);
+    }
+    canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignCenter, buf);
 }
 
 // GUI thread. Gets the locked model, never the app.
@@ -785,10 +827,11 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         break;
 
     case DeauthStateInitializing:
-        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Initializing...");
+        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignCenter, "Initializing...");
         canvas_set_font(canvas, FontSecondary);
         snprintf(buf, sizeof(buf), "waiting for %s", MODULE_CONTEXT_INITIALIZATION);
-        canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignCenter, buf);
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, buf);
+        deauth_draw_rail(canvas, model);
         break;
 
     case DeauthStateModuleActive: // handshake done, no frame yet
@@ -799,10 +842,11 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         break;
 
     case DeauthStateModuleSilent:
-        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Module went quiet");
+        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignCenter, "Module went quiet");
         canvas_set_font(canvas, FontSecondary);
         snprintf(buf, sizeof(buf), "frames %lu, errors %lu", model->frames, model->frame_errors);
-        canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignCenter, buf);
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, buf);
+        deauth_draw_rail(canvas, model);
         break;
 
     case DeauthStateModuleOutdated:
@@ -901,10 +945,6 @@ static DeauthApp* deauth_app_alloc(void) {
     view_set_previous_callback(app->view, deauth_exit_callback);
     view_dispatcher_add_view(app->view_dispatcher, DeauthViewMain, app->view);
 
-#if DEAUTH_ENABLE_BUTTONS
-    deauth_buttons_init(&app->buttons);
-#endif
-
 #if DEAUTH_ENABLE_MODULE_POWER
     app->power = furi_record_open(RECORD_POWER);
 #endif
@@ -918,6 +958,21 @@ static DeauthApp* deauth_app_alloc(void) {
     app->module_attached = true;
     deauth_module_power(app, true);
     app->state = DeauthStateInitializing;
+#endif
+
+    /* Power first, then signals. Every line the Flipper drives into the module -
+     * the four button pins and the UART TX - is a 3.3 V push-pull output, and
+     * until the module's own rail is up its ESP8266 has 0 V on VDD. A driven pin
+     * then sits above VDD + 0.3 V, outside the chip's absolute maximum, and feeds
+     * the die through the pin's clamp diode: the board half-wakes, the LED comes
+     * on, and the power-on reset never sees a clean rise, so the chip never runs.
+     * It is also the one difference between the two configurations on the bench,
+     * because a module with its own USB supply is already up before the app
+     * starts. Give the rail time to rise before anything is driven. */
+    furi_delay_ms(DEAUTH_RAIL_SETTLE_MS);
+
+#if DEAUTH_ENABLE_BUTTONS
+    deauth_buttons_init(&app->buttons);
 #endif
 
     // The expansion service may hold the UART: disable it BEFORE acquiring.
