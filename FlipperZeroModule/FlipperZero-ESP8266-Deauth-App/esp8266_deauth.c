@@ -136,8 +136,10 @@ typedef struct {
     uint32_t frames;
     uint32_t frame_errors;
     char rx_text[21]; // the first bytes, as text, for the status screen
+    char rx_hex[27]; // the same bytes in hex: readable whatever they are
     uint32_t rx_bytes; // what has arrived on the UART, at any rate
     uint32_t baud; // the rate it is being read at right now
+    bool baud_manual;
     uint16_t rail_mv; // Flipper 5 V pin, as the charger's ADC measures it
     bool rail_fault; // the boost reported a fault and shut itself down
     bool rail_otg; // the boost is meant to be driving the pin
@@ -188,6 +190,7 @@ typedef struct {
     bool rail_otg;
     bool rail_requested; // the power service still believes the rail was asked for
     uint8_t rail_tries;
+    bool baud_manual; // the rate is being stepped by hand, so stop hunting
     DeauthState state;
     bool module_attached;
     bool handshake_done;
@@ -707,7 +710,8 @@ static void deauth_poll_timer_callback(void* context) {
 
     /* A module that transmits at another rate gives a stream that never frames.
      * Keep moving through the candidates until one of them does. */
-    if(!app->handshake_done && app->frames == 0 && app->state != DeauthStateModuleCrashed &&
+    if(!app->handshake_done && app->frames == 0 && !app->baud_manual &&
+       app->state != DeauthStateModuleCrashed &&
        (furi_get_tick() - app->baud_switch_tick) > furi_ms_to_ticks(DEAUTH_BAUD_HUNT_MS)) {
         deauth_baud_next(app);
     }
@@ -865,6 +869,7 @@ static void deauth_poll_timer_callback(void* context) {
             model->frame_errors = errors;
             model->rx_bytes = app->rx_bytes;
             model->baud = deauth_baud_rates[app->baud_index];
+            model->baud_manual = app->baud_manual;
             /* The first bytes, printable ones kept, so the screen can say what
              * the module is actually sending rather than only how much. */
             size_t take = MIN(app->rx_first_len, sizeof(model->rx_text) - 1);
@@ -873,6 +878,11 @@ static void deauth_poll_timer_callback(void* context) {
                 model->rx_text[i] = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
             }
             model->rx_text[take] = '\0';
+            size_t hex_take = MIN(app->rx_first_len, (size_t)8);
+            for(size_t i = 0; i < hex_take; i++) {
+                snprintf(model->rx_hex + i * 3, 4, "%02X ", app->rx_first[i]);
+            }
+            model->rx_hex[hex_take ? hex_take * 3 - 1 : 0] = '\0';
             model->rail_mv = app->rail_mv;
             model->rail_fault = app->rail_fault;
             model->rail_otg = app->rail_otg;
@@ -934,12 +944,13 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         snprintf(
             buf,
             sizeof(buf),
-            "rx %lu B at %lu baud",
+            "rx %lu B at %lu%s",
             (unsigned long)model->rx_bytes,
-            (unsigned long)model->baud);
+            (unsigned long)model->baud,
+            model->baud_manual ? " (held)" : " baud");
         canvas_draw_str_aligned(canvas, 64, 32, AlignCenter, AlignCenter, buf);
         if(model->rx_bytes > 0) {
-            canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignCenter, model->rx_text);
+            canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignCenter, model->rx_hex);
         }
         deauth_draw_rail(canvas, model);
         break;
@@ -1001,7 +1012,19 @@ static bool deauth_input_callback(InputEvent* event, void* context) {
     }
 
     if(app->state != DeauthStateModuleActive) {
-        // Nothing to drive yet: let Back fall through so the app can be left.
+        /* Nothing to drive yet. Left and right step the listening rate by hand:
+         * a module that only speaks when its reset button is pressed sends one
+         * short burst, and an automatic hunt gives a one-in-three chance of
+         * being on the right rate when it arrives. Taking the rate by hand
+         * makes the test repeatable - set the rate, press reset, read. */
+        if(event->type == InputTypePress &&
+           (event->key == InputKeyLeft || event->key == InputKeyRight)) {
+            app->baud_manual = true;
+            deauth_baud_next(app);
+            app->redraw_pending = true;
+            return true;
+        }
+        // Let Back fall through so the app can be left.
         return false;
     }
 
