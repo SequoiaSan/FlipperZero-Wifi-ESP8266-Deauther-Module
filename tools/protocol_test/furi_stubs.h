@@ -37,7 +37,7 @@ typedef enum { FuriEventLoopEventIn } FuriEventLoopEvent;
 typedef enum { FuriEventLoopTimerTypePeriodic } FuriEventLoopTimerType;
 typedef enum { ViewDispatcherTypeFullscreen } ViewDispatcherType;
 typedef enum { ViewModelTypeLocking } ViewModelType;
-typedef enum { InputKeyUp, InputKeyDown, InputKeyOk, InputKeyBack } InputKey;
+typedef enum { InputKeyUp, InputKeyDown, InputKeyLeft, InputKeyRight, InputKeyOk, InputKeyBack } InputKey;
 typedef enum { InputTypePress, InputTypeRelease, InputTypeLong, InputTypeShort } InputType;
 typedef struct { InputKey key; InputType type; } InputEvent;
 typedef enum { FontPrimary, FontSecondary } Font;
