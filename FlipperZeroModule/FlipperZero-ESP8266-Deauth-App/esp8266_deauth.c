@@ -842,6 +842,11 @@ static void deauth_poll_timer_callback(void* context) {
             app->frame_errors,
             app->isr_dropped,
             (int)app->stage);
+
+        /* Ask for a redraw. Without the module's frames nothing else does, so
+         * every number on the status screens - the rail above all - would sit
+         * at whatever it was when the view was created and never change. */
+        app->redraw_pending = true;
     }
 
     uint32_t errors = app->frame_errors + app->isr_dropped;
