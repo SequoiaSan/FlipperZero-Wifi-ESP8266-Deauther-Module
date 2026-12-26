@@ -68,6 +68,17 @@ static inline size_t furi_stream_buffer_receive(FuriStreamBuffer* s, void* d, si
 static inline uint32_t furi_ms_to_ticks(uint32_t ms) { return ms; }
 static inline uint32_t furi_get_tick(void) { return 0; }
 static inline void furi_delay_ms(uint32_t ms) { (void)ms; }
+typedef struct { int unused; } FuriHalI2cBusHandle;
+static const FuriHalI2cBusHandle furi_hal_i2c_handle_power;
+static inline void furi_hal_i2c_acquire(const FuriHalI2cBusHandle* h) { (void)h; }
+static inline void furi_hal_i2c_release(const FuriHalI2cBusHandle* h) { (void)h; }
+static inline bool furi_hal_i2c_read_reg_8(
+    const FuriHalI2cBusHandle* h, uint8_t addr, uint8_t reg, uint8_t* out, uint32_t t) {
+    (void)h; (void)addr; (void)reg; (void)t;
+    *out = 0;
+    return true;
+}
+static inline bool furi_hal_power_is_otg_enabled(void) { return true; }
 static inline float furi_hal_power_get_usb_voltage(void) { return 5.0f; }
 static inline bool furi_hal_power_check_otg_fault(void) { return false; }
 static inline void furi_hal_gpio_init_simple(const GpioPin* p, GpioMode m) { (void)p; (void)m; }

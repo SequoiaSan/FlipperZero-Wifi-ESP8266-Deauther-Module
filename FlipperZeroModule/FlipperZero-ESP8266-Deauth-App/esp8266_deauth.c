@@ -74,6 +74,19 @@
  * and the module's own regulator follows it. */
 #define DEAUTH_RAIL_SETTLE_MS 150
 
+/* Reading the rail has to go to the charger's registers directly. The firmware's
+ * own furi_hal_power_get_usb_voltage() returns 0 unless REG11's VBUS_GD bit is
+ * set, and that bit means "a good source is attached to VBUS" - it is never set
+ * while the charger is the one driving VBUS, which is exactly the case the
+ * module runs in. So the convenience call reads 0 whenever the Flipper is
+ * powering the module, whatever the rail is doing. The ADC conversion in the
+ * same register is valid either way. */
+#define DEAUTH_BQ25896_ADDR 0xD6
+#define DEAUTH_BQ25896_REG_FAULT 0x0C
+#define DEAUTH_BQ25896_REG_VBUS 0x11
+#define DEAUTH_BQ25896_BOOST_FAULT (1 << 6)
+#define DEAUTH_I2C_TIMEOUT_MS 50
+
 /* Bench switches for finding out which line stops a module from starting. The
  * app normally drives the module's four button inputs and the Flipper's UART TX
  * into the module's RX; set either to 0 to leave those pins high-impedance and
@@ -119,8 +132,9 @@ typedef struct {
     bool screen_valid;
     uint32_t frames;
     uint32_t frame_errors;
-    uint16_t rail_mv; // Flipper 5 V pin, as the charger measures it
+    uint16_t rail_mv; // Flipper 5 V pin, as the charger's ADC measures it
     bool rail_fault; // the boost reported a fault and shut itself down
+    bool rail_otg; // the boost is meant to be driving the pin
 } DeauthModel;
 
 typedef enum {
@@ -162,6 +176,7 @@ typedef struct {
     // App thread only.
     uint16_t rail_mv;
     bool rail_fault;
+    bool rail_otg;
     DeauthState state;
     bool module_attached;
     bool handshake_done;
@@ -556,6 +571,32 @@ static void deauth_buttons_deinit(const DeauthGpioButtons* buttons) {
 #endif
 }
 
+/* The 5 V pin, measured at the charger. REG11's low seven bits are the VBUS ADC
+ * in 100 mV steps above 2600 mV, and read zero when there is nothing there. */
+static void deauth_read_rail(DeauthApp* app) {
+    uint8_t vbus = 0;
+    uint8_t fault = 0;
+    furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
+    bool ok = furi_hal_i2c_read_reg_8(
+        &furi_hal_i2c_handle_power,
+        DEAUTH_BQ25896_ADDR,
+        DEAUTH_BQ25896_REG_VBUS,
+        &vbus,
+        DEAUTH_I2C_TIMEOUT_MS);
+    ok &= furi_hal_i2c_read_reg_8(
+        &furi_hal_i2c_handle_power,
+        DEAUTH_BQ25896_ADDR,
+        DEAUTH_BQ25896_REG_FAULT,
+        &fault,
+        DEAUTH_I2C_TIMEOUT_MS);
+    furi_hal_i2c_release(&furi_hal_i2c_handle_power);
+
+    uint8_t counts = vbus & 0x7F;
+    app->rail_mv = (ok && counts) ? (uint16_t)(counts * 100 + 2600) : 0;
+    app->rail_fault = ok && (fault & DEAUTH_BQ25896_BOOST_FAULT);
+    app->rail_otg = furi_hal_power_is_otg_enabled();
+}
+
 static void deauth_module_power(DeauthApp* app, bool on) {
 #if DEAUTH_ENABLE_MODULE_POWER
     if(on) {
@@ -662,8 +703,7 @@ static void deauth_poll_timer_callback(void* context) {
          * screen: put the rail on it. The charger measures its own VBUS node,
          * which is the node pin 1 sits on, and latches a fault if the boost shut
          * down. A healthy rail reads about 5.0 V with no fault. */
-        app->rail_mv = (uint16_t)(furi_hal_power_get_usb_voltage() * 1000.0f);
-        app->rail_fault = furi_hal_power_check_otg_fault();
+        deauth_read_rail(app);
         /* While nothing has parsed, show what the bytes actually look like: it
          * separates the real stream read wrong (frame magic present but never
          * at a byte boundary) from noise (no structure at all). */
@@ -755,9 +795,10 @@ static void deauth_poll_timer_callback(void* context) {
 
         FURI_LOG_I(
             TAG,
-            "%lu baud, rail %u mV%s, state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
+            "%lu baud, rail %u mV%s%s, state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
             deauth_baud_rates[app->baud_index],
             (unsigned)app->rail_mv,
+            app->rail_otg ? " otg" : " no-otg",
             app->rail_fault ? " FAULT" : "",
             (int)app->state,
             app->rx_bytes,
@@ -784,6 +825,7 @@ static void deauth_poll_timer_callback(void* context) {
             model->frame_errors = errors;
             model->rail_mv = app->rail_mv;
             model->rail_fault = app->rail_fault;
+            model->rail_otg = app->rail_otg;
         },
         redraw);
 }
@@ -794,11 +836,13 @@ static void deauth_poll_timer_callback(void* context) {
 static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
     char buf[40];
     canvas_set_font(canvas, FontSecondary);
-    if(model->rail_fault) {
-        snprintf(buf, sizeof(buf), "5V pin: %u mV, boost FAULT", (unsigned)model->rail_mv);
-    } else {
-        snprintf(buf, sizeof(buf), "5V pin: %u mV", (unsigned)model->rail_mv);
-    }
+    snprintf(
+        buf,
+        sizeof(buf),
+        "5V pin: %u mV%s%s",
+        (unsigned)model->rail_mv,
+        model->rail_otg ? ", boost on" : ", boost off",
+        model->rail_fault ? ", FAULT" : "");
     canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignCenter, buf);
 }
 
