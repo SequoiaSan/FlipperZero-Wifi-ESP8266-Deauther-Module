@@ -74,6 +74,9 @@
  * and the module's own regulator follows it. */
 #define DEAUTH_RAIL_SETTLE_MS 150
 
+/* How many times to ask for the rail before leaving it off and saying so. */
+#define DEAUTH_RAIL_MAX_TRIES 5
+
 /* Reading the rail has to go to the charger's registers directly. The firmware's
  * own furi_hal_power_get_usb_voltage() returns 0 unless REG11's VBUS_GD bit is
  * set, and that bit means "a good source is attached to VBUS" - it is never set
@@ -135,6 +138,8 @@ typedef struct {
     uint16_t rail_mv; // Flipper 5 V pin, as the charger's ADC measures it
     bool rail_fault; // the boost reported a fault and shut itself down
     bool rail_otg; // the boost is meant to be driving the pin
+    bool rail_requested;
+    uint8_t rail_tries;
 } DeauthModel;
 
 typedef enum {
@@ -175,8 +180,11 @@ typedef struct {
 
     // App thread only.
     uint16_t rail_mv;
-    bool rail_fault;
+    bool rail_fault; // sticky: the fault register is read-clear, and the power
+                     // service reads it every second, so a fault is easy to miss
     bool rail_otg;
+    bool rail_requested; // the power service still believes the rail was asked for
+    uint8_t rail_tries;
     DeauthState state;
     bool module_attached;
     bool handshake_done;
@@ -593,14 +601,22 @@ static void deauth_read_rail(DeauthApp* app) {
 
     uint8_t counts = vbus & 0x7F;
     app->rail_mv = (ok && counts) ? (uint16_t)(counts * 100 + 2600) : 0;
-    app->rail_fault = ok && (fault & DEAUTH_BQ25896_BOOST_FAULT);
+    if(ok && (fault & DEAUTH_BQ25896_BOOST_FAULT)) app->rail_fault = true;
     app->rail_otg = furi_hal_power_is_otg_enabled();
+#if DEAUTH_ENABLE_MODULE_POWER
+    app->rail_requested = power_is_otg_enabled(app->power);
+#endif
 }
 
 static void deauth_module_power(DeauthApp* app, bool on) {
 #if DEAUTH_ENABLE_MODULE_POWER
     if(on) {
-        if(!app->otg_enabled_by_app && !power_is_otg_enabled(app->power)) {
+        /* Ask the hardware, not the power service's request flag: the service
+         * clears that flag itself when its own tick finds a boost fault, and it
+         * never asks again. Checking the flag would then read "already on" while
+         * the pin is dead. */
+        if(!furi_hal_power_is_otg_enabled()) {
+            app->rail_tries++;
             power_enable_otg(app->power, true);
             app->otg_enabled_by_app = true;
         }
@@ -704,6 +720,19 @@ static void deauth_poll_timer_callback(void* context) {
          * which is the node pin 1 sits on, and latches a fault if the boost shut
          * down. A healthy rail reads about 5.0 V with no fault. */
         deauth_read_rail(app);
+
+        /* A boost that shuts down into the module takes the power service's
+         * request flag with it, and nothing asks again. While the module has
+         * said nothing, ask again - a bounded number of times, because if the
+         * rail really cannot start into this load, repeating it forever only
+         * hides that. The count is on the screen: "boost off" after several
+         * tries, with a fault seen, is the rail failing into the module, not
+         * software forgetting to switch it on. */
+        if(app->module_attached && !app->handshake_done && !app->rail_otg &&
+           app->rail_tries < DEAUTH_RAIL_MAX_TRIES) {
+            deauth_module_power(app, true);
+            deauth_read_rail(app);
+        }
         /* While nothing has parsed, show what the bytes actually look like: it
          * separates the real stream read wrong (frame magic present but never
          * at a byte boundary) from noise (no structure at all). */
@@ -798,7 +827,9 @@ static void deauth_poll_timer_callback(void* context) {
             "%lu baud, rail %u mV%s%s, state %d, rx %lu bytes (%lu odd, magic A4-5A %lu, 4A-B4 %lu, 94-68 %lu, 52-2D %lu), frames %lu, bad frames %lu, isr drops %lu, stage %d",
             deauth_baud_rates[app->baud_index],
             (unsigned)app->rail_mv,
-            app->rail_otg ? " otg" : " no-otg",
+            app->rail_otg        ? " otg" :
+            app->rail_requested  ? " no-otg(asked)" :
+                                   " no-otg",
             app->rail_fault ? " FAULT" : "",
             (int)app->state,
             app->rx_bytes,
@@ -826,6 +857,8 @@ static void deauth_poll_timer_callback(void* context) {
             model->rail_mv = app->rail_mv;
             model->rail_fault = app->rail_fault;
             model->rail_otg = app->rail_otg;
+            model->rail_requested = app->rail_requested;
+            model->rail_tries = app->rail_tries;
         },
         redraw);
 }
@@ -834,14 +867,17 @@ static void deauth_poll_timer_callback(void* context) {
  * is the thing in question, because reading it needs the USB cable that stops the
  * module, so this is the one place a reading can be taken from. */
 static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
-    char buf[40];
+    char buf[64];
     canvas_set_font(canvas, FontSecondary);
     snprintf(
         buf,
         sizeof(buf),
-        "5V pin: %u mV%s%s",
+        "5V: %u mV, %s, %ux%s",
         (unsigned)model->rail_mv,
-        model->rail_otg ? ", boost on" : ", boost off",
+        model->rail_otg       ? "boost on" :
+        model->rail_requested ? "boost off, asked" :
+                                "boost off",
+        (unsigned)model->rail_tries,
         model->rail_fault ? ", FAULT" : "");
     canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignCenter, buf);
 }
