@@ -135,6 +135,8 @@ typedef struct {
     bool screen_valid;
     uint32_t frames;
     uint32_t frame_errors;
+    uint32_t rx_bytes; // what has arrived on the UART, at any rate
+    uint32_t baud; // the rate it is being read at right now
     uint16_t rail_mv; // Flipper 5 V pin, as the charger's ADC measures it
     bool rail_fault; // the boost reported a fault and shut itself down
     bool rail_otg; // the boost is meant to be driving the pin
@@ -859,6 +861,8 @@ static void deauth_poll_timer_callback(void* context) {
         {
             model->frames = app->frames;
             model->frame_errors = errors;
+            model->rx_bytes = app->rx_bytes;
+            model->baud = deauth_baud_rates[app->baud_index];
             model->rail_mv = app->rail_mv;
             model->rail_fault = app->rail_fault;
             model->rail_otg = app->rail_otg;
@@ -884,7 +888,7 @@ static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
                                 "boost off",
         (unsigned)model->rail_tries,
         model->rail_fault ? ", FAULT" : "");
-    canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignCenter, buf);
+    canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignCenter, buf);
 }
 
 // GUI thread. Gets the locked model, never the app.
@@ -912,10 +916,18 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         break;
 
     case DeauthStateInitializing:
-        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignCenter, "Initializing...");
+        canvas_draw_str_aligned(canvas, 64, 20, AlignCenter, AlignCenter, "Initializing...");
         canvas_set_font(canvas, FontSecondary);
-        snprintf(buf, sizeof(buf), "waiting for %s", MODULE_CONTEXT_INITIALIZATION);
-        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, buf);
+        /* The byte count is the first question, ahead of the rail: anything at
+         * all arriving means the module is alive and talking, whether or not it
+         * is being read at the right rate. */
+        snprintf(
+            buf,
+            sizeof(buf),
+            "rx %lu B at %lu baud",
+            (unsigned long)model->rx_bytes,
+            (unsigned long)model->baud);
+        canvas_draw_str_aligned(canvas, 64, 34, AlignCenter, AlignCenter, buf);
         deauth_draw_rail(canvas, model);
         break;
 
