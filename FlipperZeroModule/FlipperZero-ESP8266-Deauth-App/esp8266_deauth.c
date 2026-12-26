@@ -97,6 +97,13 @@
 #define DEAUTH_ENABLE_BUTTONS 1
 #define DEAUTH_DRIVE_SERIAL_TX 1
 
+/* The bench readouts: received byte count, listening rate, the newest line the
+ * module sent, and the 5 V rail read from the charger. They belong to a session
+ * spent finding out why a module would not start, and they are noise once it
+ * does, so the normal build leaves them out. Set to 1 to get them back, which
+ * also puts the listening rate under left and right. */
+#define DEAUTH_DEBUG_SCREEN 0
+
 /* Two rates, and the second is not a guess at the module's data rate: when an
  * ESP8266 panics, its postmortem handler prints the exception and a stack dump
  * at the core's debug rate, whatever the sketch set. So listening there tells a
@@ -917,6 +924,7 @@ static void deauth_poll_timer_callback(void* context) {
 /* The rail, on the screen. The Flipper's log is out of reach whenever the module
  * is the thing in question, because reading it needs the USB cable that stops the
  * module, so this is the one place a reading can be taken from. */
+#if DEAUTH_DEBUG_SCREEN
 static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
     char buf[64];
     canvas_set_font(canvas, FontSecondary);
@@ -932,6 +940,7 @@ static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
         model->rail_fault ? ", FAULT" : "");
     canvas_draw_str_aligned(canvas, 64, 62, AlignCenter, AlignCenter, buf);
 }
+#endif
 
 // GUI thread. Gets the locked model, never the app.
 static void deauth_draw_callback(Canvas* canvas, void* _model) {
@@ -958,8 +967,12 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         break;
 
     case DeauthStateInitializing:
-        canvas_draw_str_aligned(canvas, 64, 10, AlignCenter, AlignCenter, "Initializing...");
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, "Initializing...");
         canvas_set_font(canvas, FontSecondary);
+#if !DEAUTH_DEBUG_SCREEN
+        canvas_draw_str_aligned(
+            canvas, 64, 42, AlignCenter, AlignCenter, "Waiting for the module");
+#else
         /* The byte count is the first question, ahead of the rail: anything at
          * all arriving means the module is alive and talking, whether or not it
          * is being read at the right rate. */
@@ -1009,6 +1022,7 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
             }
         }
         deauth_draw_rail(canvas, model);
+#endif
         break;
 
     case DeauthStateModuleActive: // handshake done, no frame yet
@@ -1023,7 +1037,9 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         canvas_set_font(canvas, FontSecondary);
         snprintf(buf, sizeof(buf), "frames %lu, errors %lu", model->frames, model->frame_errors);
         canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, buf);
+#if DEAUTH_DEBUG_SCREEN
         deauth_draw_rail(canvas, model);
+#endif
         break;
 
     case DeauthStateModuleOutdated:
@@ -1073,6 +1089,7 @@ static bool deauth_input_callback(InputEvent* event, void* context) {
          * short burst, and an automatic hunt gives a one-in-three chance of
          * being on the right rate when it arrives. Taking the rate by hand
          * makes the test repeatable - set the rate, press reset, read. */
+#if DEAUTH_DEBUG_SCREEN
         if(event->type == InputTypePress &&
            (event->key == InputKeyLeft || event->key == InputKeyRight)) {
             app->baud_manual = true;
@@ -1080,6 +1097,7 @@ static bool deauth_input_callback(InputEvent* event, void* context) {
             app->redraw_pending = true;
             return true;
         }
+#endif
         // Let Back fall through so the app can be left.
         return false;
     }
