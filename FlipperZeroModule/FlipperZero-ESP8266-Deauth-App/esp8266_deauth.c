@@ -135,7 +135,7 @@ typedef struct {
     bool screen_valid;
     uint32_t frames;
     uint32_t frame_errors;
-    char rx_text[21]; // the first bytes, as text, for the status screen
+    char rx_text[64]; // the first bytes, as text, for the status screen
     char rx_hex[27]; // the same bytes in hex: readable whatever they are
     uint32_t rx_bytes; // what has arrived on the UART, at any rate
     uint32_t baud; // the rate it is being read at right now
@@ -908,7 +908,7 @@ static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
                                 "boost off",
         (unsigned)model->rail_tries,
         model->rail_fault ? ", FAULT" : "");
-    canvas_draw_str_aligned(canvas, 64, 54, AlignCenter, AlignCenter, buf);
+    canvas_draw_str_aligned(canvas, 64, 62, AlignCenter, AlignCenter, buf);
 }
 
 // GUI thread. Gets the locked model, never the app.
@@ -936,7 +936,7 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
         break;
 
     case DeauthStateInitializing:
-        canvas_draw_str_aligned(canvas, 64, 20, AlignCenter, AlignCenter, "Initializing...");
+        canvas_draw_str_aligned(canvas, 64, 10, AlignCenter, AlignCenter, "Initializing...");
         canvas_set_font(canvas, FontSecondary);
         /* The byte count is the first question, ahead of the rail: anything at
          * all arriving means the module is alive and talking, whether or not it
@@ -948,9 +948,30 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
             (unsigned long)model->rx_bytes,
             (unsigned long)model->baud,
             model->baud_manual ? " (held)" : " baud");
-        canvas_draw_str_aligned(canvas, 64, 32, AlignCenter, AlignCenter, buf);
+        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignCenter, buf);
         if(model->rx_bytes > 0) {
-            canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignCenter, model->rx_hex);
+            /* The boot ROM's banner reads as text at 74880 and as rubbish
+             * anywhere else, so show both: three lines of text when most of it
+             * is printable, the hex otherwise. The banner's "rst cause" and
+             * "boot mode" are the two fields worth having. */
+            size_t printable = 0, len = strlen(model->rx_text);
+            for(size_t i = 0; i < len; i++) {
+                if(model->rx_text[i] != '.') printable++;
+            }
+            if(len && printable * 2 > len) {
+                char line[22];
+                for(size_t l = 0; l < 3; l++) {
+                    size_t at = l * 21;
+                    if(at >= len) break;
+                    size_t take = MIN(len - at, (size_t)21);
+                    memcpy(line, model->rx_text + at, take);
+                    line[take] = '\0';
+                    canvas_draw_str_aligned(
+                        canvas, 64, 40 + (int)l * 8, AlignCenter, AlignCenter, line);
+                }
+            } else {
+                canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignCenter, model->rx_hex);
+            }
         }
         deauth_draw_rail(canvas, model);
         break;
