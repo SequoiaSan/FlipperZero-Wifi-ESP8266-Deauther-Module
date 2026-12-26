@@ -135,6 +135,7 @@ typedef struct {
     bool screen_valid;
     uint32_t frames;
     uint32_t frame_errors;
+    char rx_text[21]; // the first bytes, as text, for the status screen
     uint32_t rx_bytes; // what has arrived on the UART, at any rate
     uint32_t baud; // the rate it is being read at right now
     uint16_t rail_mv; // Flipper 5 V pin, as the charger's ADC measures it
@@ -660,6 +661,8 @@ static void deauth_baud_next(DeauthApp* app) {
     app->rx_bytes = 0;
     app->rx_odd = 0;
     app->rx_sample_len = 0;
+    app->rx_first_len = 0;
+    app->rx_first_logged = false;
     app->rx_mid_len = 0;
     app->rx_mid_logged = false;
     app->isr_dropped = 0;
@@ -704,8 +707,7 @@ static void deauth_poll_timer_callback(void* context) {
 
     /* A module that transmits at another rate gives a stream that never frames.
      * Keep moving through the candidates until one of them does. */
-    if(!app->handshake_done && app->frames == 0 && app->rx_bytes > 0 &&
-       app->state != DeauthStateModuleCrashed &&
+    if(!app->handshake_done && app->frames == 0 && app->state != DeauthStateModuleCrashed &&
        (furi_get_tick() - app->baud_switch_tick) > furi_ms_to_ticks(DEAUTH_BAUD_HUNT_MS)) {
         deauth_baud_next(app);
     }
@@ -863,6 +865,14 @@ static void deauth_poll_timer_callback(void* context) {
             model->frame_errors = errors;
             model->rx_bytes = app->rx_bytes;
             model->baud = deauth_baud_rates[app->baud_index];
+            /* The first bytes, printable ones kept, so the screen can say what
+             * the module is actually sending rather than only how much. */
+            size_t take = MIN(app->rx_first_len, sizeof(model->rx_text) - 1);
+            for(size_t i = 0; i < take; i++) {
+                uint8_t b = app->rx_first[i];
+                model->rx_text[i] = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
+            }
+            model->rx_text[take] = '\0';
             model->rail_mv = app->rail_mv;
             model->rail_fault = app->rail_fault;
             model->rail_otg = app->rail_otg;
@@ -888,7 +898,7 @@ static void deauth_draw_rail(Canvas* canvas, const DeauthModel* model) {
                                 "boost off",
         (unsigned)model->rail_tries,
         model->rail_fault ? ", FAULT" : "");
-    canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignCenter, buf);
+    canvas_draw_str_aligned(canvas, 64, 54, AlignCenter, AlignCenter, buf);
 }
 
 // GUI thread. Gets the locked model, never the app.
@@ -927,7 +937,10 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
             "rx %lu B at %lu baud",
             (unsigned long)model->rx_bytes,
             (unsigned long)model->baud);
-        canvas_draw_str_aligned(canvas, 64, 34, AlignCenter, AlignCenter, buf);
+        canvas_draw_str_aligned(canvas, 64, 32, AlignCenter, AlignCenter, buf);
+        if(model->rx_bytes > 0) {
+            canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignCenter, model->rx_text);
+        }
         deauth_draw_rail(canvas, model);
         break;
 
