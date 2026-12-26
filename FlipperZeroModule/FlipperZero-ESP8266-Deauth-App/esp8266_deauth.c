@@ -136,6 +136,7 @@ typedef struct {
     uint32_t frames;
     uint32_t frame_errors;
     char rx_text[64]; // the first bytes, as text, for the status screen
+    char last_line[48]; // the newest complete line of text
     char rx_hex[27]; // the same bytes in hex: readable whatever they are
     uint32_t rx_bytes; // what has arrived on the UART, at any rate
     uint32_t baud; // the rate it is being read at right now
@@ -220,6 +221,9 @@ typedef struct {
     uint8_t rx_mid[256]; // a raw window from the middle of the stream
     size_t rx_mid_len;
     bool rx_mid_logged;
+    char line[48]; // the line being assembled
+    size_t line_len;
+    char last_line[48]; // the newest complete one, for the screen
     uint8_t rx_first[64]; // the first bytes after the port opens: the boot banner
     size_t rx_first_len;
     bool rx_first_logged;
@@ -538,6 +542,21 @@ static void deauth_rx_stream_callback(FuriEventLoopObject* object, void* context
             app->rx_first_len += take;
         }
         for(size_t i = 0; i < received; i++) {
+            /* The newest complete line of text. The first bytes after a reset
+             * are always the boot ROM's banner, which is the one thing we no
+             * longer need to see; whatever the sketch says afterwards - its
+             * handshake, or a crash postmortem - arrives further down the
+             * stream, and this is the window that holds it. */
+            uint8_t b = chunk[i];
+            if(b == '\n' || b == '\r') {
+                if(app->line_len >= 4) {
+                    memcpy(app->last_line, app->line, app->line_len);
+                    app->last_line[app->line_len] = '\0';
+                }
+                app->line_len = 0;
+            } else if(app->line_len < sizeof(app->line) - 1) {
+                app->line[app->line_len++] = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
+            }
             app->rx_hist[chunk[i]]++;
             if(chunk[i] & 1) app->rx_odd++;
             if(app->rx_prev == 0xA4 && chunk[i] == 0x5A) app->rx_magic_variant[0]++;
@@ -666,6 +685,8 @@ static void deauth_baud_next(DeauthApp* app) {
     app->rx_sample_len = 0;
     app->rx_first_len = 0;
     app->rx_first_logged = false;
+    app->line_len = 0;
+    app->last_line[0] = '\0';
     app->rx_mid_len = 0;
     app->rx_mid_logged = false;
     app->isr_dropped = 0;
@@ -878,6 +899,7 @@ static void deauth_poll_timer_callback(void* context) {
                 model->rx_text[i] = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
             }
             model->rx_text[take] = '\0';
+            memcpy(model->last_line, app->last_line, sizeof(model->last_line));
             size_t hex_take = MIN(app->rx_first_len, (size_t)8);
             for(size_t i = 0; i < hex_take; i++) {
                 snprintf(model->rx_hex + i * 3, 4, "%02X ", app->rx_first[i]);
@@ -958,7 +980,20 @@ static void deauth_draw_callback(Canvas* canvas, void* _model) {
             for(size_t i = 0; i < len; i++) {
                 if(model->rx_text[i] != '.') printable++;
             }
-            if(len && printable * 2 > len) {
+            if(model->last_line[0]) {
+                /* Two lines of the newest one, which beats the banner. */
+                char line[25];
+                size_t ll = strlen(model->last_line);
+                for(size_t l = 0; l < 2; l++) {
+                    size_t at = l * 24;
+                    if(at >= ll) break;
+                    size_t take = MIN(ll - at, (size_t)24);
+                    memcpy(line, model->last_line + at, take);
+                    line[take] = '\0';
+                    canvas_draw_str_aligned(
+                        canvas, 64, 40 + (int)l * 9, AlignCenter, AlignCenter, line);
+                }
+            } else if(len && printable * 2 > len) {
                 char line[22];
                 for(size_t l = 0; l < 3; l++) {
                     size_t at = l * 21;
